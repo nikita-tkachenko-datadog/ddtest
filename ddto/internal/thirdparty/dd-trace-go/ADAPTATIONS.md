@@ -464,8 +464,8 @@ These files are local:
 - `line_coverage_runtime.go`, the accessors that ddto's edit adds to the
   runtime, nil in a binary built without line coverage;
 - `civisibility/integrations/gotesting/line_coverage.go`, which opens a
-  test's window before its body and closes it in a cleanup, and gives the
-  slot up while `t.Parallel` waits;
+  test's window before its body and closes it in a cleanup, or hands it to an
+  example to close, and gives the slot up while `t.Parallel` waits;
 - `civisibility/utils/cli_settings_state.go`, the settings answer of the
   CLI's Git worker.
 
@@ -475,8 +475,11 @@ Changes to the port's other files:
   upload, and `IsLineCoverageActive` extends the session's
   `test.code_coverage.enabled` tag. `executeInternalTest` opens the window
   of a top-level test, and `instrumentation_orchestrion.go` that of a
-  subtest, both where Go's counters would collect: retries and executions
-  whose coverage is suppressed get none. Executable examples get none.
+  subtest or a fuzz seed, both where Go's counters would collect: retries and
+  executions whose coverage is suppressed get none. `testingF.go` opens the
+  window of a fuzz target's root before its body, and `testingExample.go`
+  that of an executable example, which closes when the example returns;
+  upstream collects no per-test coverage for either.
 - `testing_hooks.go` sets `testingHookParallelWait`, which ddto's edit of
   `T.Parallel` calls.
 - `coverage_payload.go` and `coverage_writer.go` take any record that
@@ -490,7 +493,9 @@ Checks: the collector's unit tests in `line_coverage_test.go`, among them
 `TestLineCoverageWindowRecord`, `TestLineCoverageSubtestWindows`,
 `TestLineCoverageLanes`, `TestLineCoveragePauseResume` and
 `TestLineCoverageLineTable`; `TestRunAnswersSettingsBeforeProceeding` for the
-worker, and `TestGitWorkerCodeCoverage` for the CLI.
+worker, and `TestGitWorkerCodeCoverage` for the CLI; `TestMiniLineCoverage`
+for the records of tests, subtests, parallel tests, examples, fuzz roots and
+seeds.
 
 ## Coverage module identity
 

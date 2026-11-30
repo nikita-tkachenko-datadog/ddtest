@@ -210,6 +210,9 @@ func (ddm *M) executeInternalFuzzTarget(info *testingFInfo) func(*testing.F) {
 				panic(terminal)
 			}
 		}()
+		// The root's record holds the lines the target runs outside its seeds,
+		// which open windows of their own.
+		openLineCoverageWindow(f, suite, test, execMeta)
 		info.originalFunc(f)
 		bodyReturned = true
 	}

@@ -757,14 +757,17 @@ linker adds a table that maps each block to its lines, from a compile of the
 package without probes, so the lines are those that the compiler gives the
 code without them.
 
-**What a test reports.** Each top-level test and subtest opens a window
-before its body: its goroutine leases a slot, which the goroutines that it
-starts carry. While `t.Parallel` waits, the test gives the slot up. After the
-test's cleanups, Mini reads the slot's rows and sends one record for the
-execution, so a subtest's lines are in its own record, not its parent's.
-Executable examples, retries and executions whose coverage is suppressed get
-no window. Lines that run outside any window go to a record that the session
-shares, and so do the lines of package initializers, which also go to each
-test that runs code of their file. 127 executions can hold a slot at a time;
+**What a test reports.** Each top-level test, subtest, executable example
+and fuzz target opens a window before its body: its goroutine leases a slot,
+which the goroutines that it starts carry. While `t.Parallel` waits, the test
+gives the slot up. After the test's cleanups, or when an example returns, Mini
+reads the slot's rows and sends one record for the execution, so a subtest's
+lines are in its own record, not its parent's. A fuzz target's record holds
+what its body runs outside the seeds, such as its setup and `f.Add` calls;
+each seed opens its own window when the fuzz function runs for it. Retries and
+executions whose coverage is suppressed get no window. Lines that run outside
+any window go to a record that the session shares, and so do the later lines
+of goroutines that outlive their test's window and the lines of package
+initializers, which also go to each test that runs code of their file. 127 executions can hold a slot at a time;
 one that finds none has no record, and Mini warns once at exit with their
 count.

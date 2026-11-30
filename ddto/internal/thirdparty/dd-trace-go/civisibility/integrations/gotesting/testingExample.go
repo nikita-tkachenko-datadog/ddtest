@@ -20,6 +20,7 @@ import (
 	"github.com/DataDog/ddtest/ddto/internal/cidelivery"
 	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/constants"
 	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/integrations"
+	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting/coverage"
 	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/utils"
 	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/ddtrace/ext"
 )
@@ -138,8 +139,12 @@ func (ddm *M) executeInternalExample(info *testingExampleInfo) func() {
 
 		finished := false
 		var isolatedResult *exampleExecutionResult
+		var window *coverage.LineCoverageWindow
 		defer func() {
 			finishTime := time.Now()
+			// The window ends with the body: goroutines the example left
+			// running go to no test from here.
+			window.Close(suite.SuiteID(), test.TestID())
 			_ = writer.Close()
 			os.Stdout = stdout
 			capture := <-output
@@ -184,6 +189,7 @@ func (ddm *M) executeInternalExample(info *testingExampleInfo) func() {
 			}
 		}()
 
+		window = openExecutionLineCoverageWindow(execMeta)
 		if maskedByTestManagement {
 			result := runManagedExample(info.originalFunc)
 			isolatedResult = &result
