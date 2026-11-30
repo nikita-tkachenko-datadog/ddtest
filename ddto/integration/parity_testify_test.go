@@ -232,9 +232,11 @@ func canonicalTestifyDiagnostic(text string) string {
 	sdkPath := "/internal/civisibility/"
 	miniPath := "/internal/thirdparty/dd-trace-go/civisibility/"
 	lines := strings.Split(text, "\n")
+	sdkLines, stackLines, traceLines := make([]bool, len(lines)), make([]bool, len(lines)), make([]bool, len(lines))
 	stack, assertionTrace := false, false
 	for i, line := range lines {
 		miniLocation := strings.Contains(line, miniPath)
+		sdkLines[i] = strings.Contains(line, sdkPath)
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "Error Trace:") {
 			assertionTrace = true
@@ -278,8 +280,71 @@ func canonicalTestifyDiagnostic(text string) string {
 			}
 		}
 		lines[i] = line
+		stackLines[i], traceLines[i] = stack, assertionTrace
 	}
-	return strings.Join(lines, "\n")
+	dropped := testifySplitFrameLines(lines, sdkLines, stackLines, traceLines)
+	kept := make([]string, 0, len(lines))
+	for i, line := range lines {
+		if !dropped[i] {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+// testifySplitFrameLines returns the lines of the SDK frames that Mini's split
+// of test functions removes, as sdkSplitFrames selects them, in canonical
+// Testify diagnostics. A goroutine stack has a function line and an indented
+// location line for each frame. An assertion trace has a location per line
+// and stops before tRunner; its first line, the assertion's caller, always
+// stays.
+func testifySplitFrameLines(lines []string, sdkLines, stackLines, traceLines []bool) map[int]bool {
+	const sourcePrefix = "ci-runtime/civisibility/"
+	location := func(line string) string {
+		if start := strings.Index(line, sourcePrefix); start >= 0 {
+			return line[start+len(sourcePrefix):]
+		}
+		return strings.TrimSpace(line)
+	}
+	indented := func(line string) bool { return strings.HasPrefix(strings.TrimLeft(line, " "), "\t") }
+	dropped := map[int]bool{}
+	var frames []stackFrame
+	var frameLines [][]int
+	trace := false
+	flush := func() {
+		for frame, drop := range sdkSplitFrames(frames, trace) {
+			for _, line := range frameLines[frame] {
+				dropped[line] = drop
+			}
+		}
+		frames, frameLines = nil, nil
+	}
+	for i := 0; i < len(lines); i++ {
+		switch {
+		case traceLines[i]:
+			header := strings.HasPrefix(strings.TrimSpace(lines[i]), "Error Trace:")
+			if header || !trace {
+				flush()
+				trace = true
+			}
+			frames = append(frames, stackFrame{location: location(lines[i]), sdk: sdkLines[i] && !header})
+			frameLines = append(frameLines, []int{i})
+		case stackLines[i] && i+1 < len(lines) && stackLines[i+1] && !traceLines[i+1] &&
+			strings.TrimSpace(lines[i]) != "" && !indented(lines[i]) && indented(lines[i+1]):
+			if trace {
+				flush()
+				trace = false
+			}
+			function := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(lines[i]), sourcePrefix), "()")
+			frames = append(frames, stackFrame{function: function, location: location(lines[i+1]), sdk: sdkLines[i+1]})
+			frameLines = append(frameLines, []int{i, i + 1})
+			i++
+		default:
+			flush()
+		}
+	}
+	flush()
+	return dropped
 }
 func normalizeTestifyEvents(t *testing.T, events []map[string]any) {
 	t.Helper()

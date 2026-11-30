@@ -29,23 +29,26 @@ type TestingSources struct {
 	// before the test waits, and the function that it returns once the wait
 	// ends: see MiniHooks.
 	ParallelWait bool
+	// TestBody reports that tRunner and T.Run call the test body hooks: see
+	// TestingOptions.TestBody.
+	TestBody bool
 }
 
 // Transform validates every required hook before returning rewritten sources.
 // Logical filenames are retained in line directives for diagnostics and stacks.
 func Transform(files map[string][]byte) (TestingSources, error) {
-	return transform(files, false, false, false)
+	return transform(files, false, false, false, false)
 }
 
 // TransformWithFuzz adds the F.Fuzz hook supported by both selected runtimes.
 func TransformWithFuzz(files map[string][]byte) (TestingSources, error) {
-	return transform(files, true, false, false)
+	return transform(files, true, false, false, false)
 }
 
 // TransformWithTimeout also edits testing's -timeout alarm for TimeoutHook,
 // when the alarm has the expected shape: see TestingSources.Timeout.
 func TransformWithTimeout(files map[string][]byte) (TestingSources, error) {
-	return transform(files, true, true, false)
+	return transform(files, true, true, false, false)
 }
 
 // TestingOptions selects the optional edits of TransformWithOptions.
@@ -55,15 +58,26 @@ type TestingOptions struct {
 	// ParallelWait edits T.Parallel for line coverage: see
 	// TestingSources.ParallelWait.
 	ParallelWait bool
+	// TestBody makes tRunner call the body of an instrumented test from its
+	// own frame, as it calls a test that is not instrumented, so that the
+	// test's stack is the one that go test gives it: T.Run instruments
+	// subtests for it. It applies when tRunner has the expected shape: see
+	// TestingSources.TestBody and tRunnerBodyEdit.
+	TestBody bool
 }
 
 // TransformWithOptions adds the F.Fuzz hook, as TransformWithFuzz does, and
 // the edits that opts selects.
 func TransformWithOptions(files map[string][]byte, opts TestingOptions) (TestingSources, error) {
-	return transform(files, true, opts.Timeout, opts.ParallelWait)
+	return transform(files, true, opts.Timeout, opts.ParallelWait, opts.TestBody)
 }
 
-func transform(files map[string][]byte, fuzz, timeout, parallelWait bool) (TestingSources, error) {
+type parsedFile struct {
+	fs   *token.FileSet
+	file *ast.File
+}
+
+func transform(files map[string][]byte, fuzz, timeout, parallelWait, testBody bool) (TestingSources, error) {
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
@@ -72,6 +86,7 @@ func transform(files map[string][]byte, fuzz, timeout, parallelWait bool) (Testi
 	counts := map[string]int{}
 	output := map[string][]byte{}
 	parallelStop, alarmEdited := false, false
+	parsed := map[string]parsedFile{}
 	for _, name := range names {
 		src := files[name]
 		if bytes.Contains(src, []byte("__dd_civisibility_")) {
@@ -84,8 +99,37 @@ func transform(files map[string][]byte, fuzz, timeout, parallelWait bool) (Testi
 		if err != nil {
 			return TestingSources{}, err
 		}
+		parsed[name] = parsedFile{fs, file}
+	}
+	// T.Run's edit depends on whether tRunner's applies, so find it first.
+	var bodyEdit *edit
+	bodyFile := ""
+	if testBody {
+		for _, name := range names {
+			for _, decl := range parsed[name].file.Decls {
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "tRunner" && fn.Body != nil {
+					if bodyEdit != nil {
+						return TestingSources{}, fmt.Errorf("ambiguous testing hook tRunner")
+					}
+					if e, ok := tRunnerBodyEdit(parsed[name].fs, name, files[name], fn); ok {
+						bodyEdit, bodyFile = &e, name
+					} else {
+						bodyFile = name
+					}
+				}
+			}
+		}
+		testBody = bodyEdit != nil
+	}
+	for _, name := range names {
+		src := files[name]
+		fs, file := parsed[name].fs, parsed[name].file
 		parallelStop = parallelStop || declaresParallelStop(file)
 		var edits []edit
+		if testBody && name == bodyFile {
+			edits = append(edits, *bodyEdit)
+			counts["tRunner"]++
+		}
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Body == nil || fn.Recv == nil {
@@ -154,6 +198,12 @@ defer func() {
 					return TestingSources{}, err
 				}
 				prefix = f + " = __dd_civisibility_instrumentTestingTFunc(" + f + ")"
+				if testBody {
+					// tRunner's hook takes the subtest's split; the deferred
+					// release removes it when T.Run returns before tRunner
+					// starts, as for a subtest that -run filters out.
+					prefix = f + " = " + miniTestBodyHooks[0].Call + "(" + f + ")\ndefer " + miniTestBodyHooks[1].Call + "(" + f + ")"
+				}
 			case "F.Fuzz":
 				if !fuzz {
 					continue
@@ -274,6 +324,9 @@ defer func() {
 	if fuzz {
 		required = append(required, "F.Fuzz")
 	}
+	if testBody {
+		required = append(required, "tRunner")
+	}
 	for _, key := range required {
 		if counts[key] == 0 {
 			return TestingSources{}, fmt.Errorf("missing testing hook %s", key)
@@ -282,5 +335,61 @@ defer func() {
 			return TestingSources{}, fmt.Errorf("ambiguous testing hook %s: %d matches", key, counts[key])
 		}
 	}
-	return TestingSources{Files: output, ParallelStop: parallelStop, Timeout: alarmEdited, ParallelWait: parallelWait}, nil
+	return TestingSources{Files: output, ParallelStop: parallelStop, Timeout: alarmEdited, ParallelWait: parallelWait, TestBody: testBody}, nil
+}
+
+// tRunnerBodyEdit returns the edit that replaces tRunner's call of its test
+// function, fn(t), when tRunner calls it once among its statements and then
+// marks t finished, as Go 1.25 to 1.27 do; ok is false otherwise. For an
+// instrumented test, the hook runs the test up to its body and returns the
+// body and the function that finishes the test, and tRunner calls the body
+// from its own frame, as it calls fn. Otherwise tRunner calls fn. Line
+// directives keep both calls at the original call's line and column, which
+// stacks and testing's helper search report. When the body panics or exits,
+// the deferred function finishes the test; the value it returns is the panic
+// that goes on, and when it stops the panic, tRunner's test is finished, as
+// it is when fn returns.
+func tRunnerBodyEdit(fs *token.FileSet, name string, src []byte, fn *ast.FuncDecl) (e edit, ok bool) {
+	var params []string
+	for _, field := range fn.Type.Params.List {
+		for _, id := range field.Names {
+			params = append(params, id.Name)
+		}
+	}
+	if len(params) != 2 {
+		return edit{}, false
+	}
+	t, f := params[0], params[1]
+	text := func(n ast.Node) string {
+		return string(src[fs.Position(n.Pos()).Offset:fs.Position(n.End()).Offset])
+	}
+	call := -1
+	for i, stmt := range fn.Body.List {
+		if _, isExpr := stmt.(*ast.ExprStmt); isExpr && text(stmt) == f+"("+t+")" {
+			if call >= 0 {
+				return edit{}, false
+			}
+			call = i
+		}
+	}
+	finished := []string{t + ".mu.Lock()", t + ".finished = true", t + ".mu.Unlock()"}
+	if call < 0 || len(fn.Body.List) != call+1+len(finished) {
+		return edit{}, false
+	}
+	for i, want := range finished {
+		if text(fn.Body.List[call+1+i]) != want {
+			return edit{}, false
+		}
+	}
+	stmt := fn.Body.List[call]
+	start, end := fs.Position(stmt.Pos()), fs.Position(stmt.End())
+	at := func(p token.Position) string { return name + ":" + strconv.Itoa(p.Line) + ":" + strconv.Itoa(p.Column) }
+	replacement := fmt.Sprintf(`if __dd_body, __dd_finish := %[1]s(%[2]s, %[3]s); __dd_finish != nil { __dd_state := 0; defer func() { if __dd_state != 0 { return }; __dd_state = 2; __dd_r := recover(); if __dd_p := __dd_finish(__dd_r, false); __dd_p != nil { panic(__dd_p) }; if __dd_r != nil { %[4]s; %[5]s; %[6]s } }(); if __dd_body != nil {
+//line %[7]s
+__dd_body(%[2]s)
+/*line %[8]s*/}; __dd_state = 1; if __dd_p := __dd_finish(nil, true); __dd_p != nil { panic(__dd_p) }; __dd_state = 2 } else {
+//line %[7]s
+%[3]s(%[2]s)
+/*line %[8]s*/}`, miniTestBodyHooks[2].Call, t, f, finished[0], finished[1], finished[2], at(start), at(end))
+	return edit{start.Offset, end.Offset, replacement}, true
 }

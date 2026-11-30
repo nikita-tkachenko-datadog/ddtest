@@ -731,23 +731,67 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 		testIsNew = false
 	}
 
-	// Instrument the test function
+	// Instrument the test function. Its closure comes first, so that its name
+	// in error stacks stays the SDK's.
+	var prepareTest testBodySplit
 	instrumentedFunc := func(t *testing.T) {
+		if !testInfo.directTestFunc { // Set this func as a helper func of t, unless tRunner calls it: see directTestFunc
+			t.Helper()
+		}
+		body, finish := prepareTest(t)
+		bodyEnded := false
+		defer func() {
+			if !bodyEnded {
+				bodyEnded = true
+				if p := finish(recover(), false); p != nil {
+					panic(p)
+				}
+			}
+		}()
+		if body != nil {
+			body(t)
+		}
+		bodyEnded = true
+		if p := finish(nil, true); p != nil {
+			panic(p)
+		}
+	}
+
+	// prepareTest runs the test's instrumentation up to the call of its body:
+	// see testBodySplit. instrumentedFunc calls the parts itself when no runner
+	// splits it.
+	prepareTest = func(t *testing.T) (body func(*testing.T), finish func(any, bool) any) {
 		if cidelivery.Enabled() {
 			// The first cleanup runs after user cleanups and parallel descendants.
 			// Keep the original instrumented function identity for hook recognition.
 			t.Cleanup(cidelivery.Begin())
 		}
-		if !testInfo.directTestFunc { // Set this func as a helper func of t, unless tRunner calls it: see directTestFunc
-			t.Helper()
-		}
 		// Get the metadata regarding the execution (in case is already created from the additional features)
 		execMeta := getTestMetadata(t)
-		if execMeta == nil {
-			// in case there's no additional features then we create the metadata for this execution and defer the disposal
+		createdMetadata := execMeta == nil
+		if createdMetadata {
+			// in case there's no additional features then we create the metadata for this execution and dispose it at the end
 			execMeta = createTestMetadata(t, nil)
-			defer deleteTestMetadata(t)
 		}
+		// Until the body is handed off, a panic or Goexit here disposes of the
+		// metadata, and once finish exists, finishes the test as the body's would.
+		handedOff := false
+		defer func() {
+			if handedOff {
+				return
+			}
+			if finish == nil {
+				if createdMetadata {
+					deleteTestMetadata(t)
+				}
+				return
+			}
+			p := finish(recover(), false)
+			body, finish = nil, finishedTest
+			if p != nil {
+				panic(p)
+			}
+		}()
 		execMeta.identity = testInfo.identity
 		execMeta.quarantinedRaceProcess = wrapperOpts.quarantinedRaceProcess
 
@@ -767,7 +811,13 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 				// Disabled fast-path executions close their test event before the normal defer is registered.
 				checkModuleAndSuite(module, suite)
 			}
-			return
+			handedOff = true
+			return nil, func(any, bool) any {
+				if createdMetadata {
+					deleteTestMetadata(t)
+				}
+				return nil
+			}
 		}
 
 		// Check if the test needs to be skipped by ITR after all execution
@@ -786,7 +836,7 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 				checkModuleAndSuite(module, suite)
 			}
 			t.Skip(constants.SkippedByITRReason)
-			return
+			return nil, finishedTest // Skip ends the goroutine: not reached
 		}
 		if itrDecision.forcedRun {
 			execMeta.isItrForcedRun = true
@@ -824,16 +874,17 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 		instrumentChattyPrinter(t)
 
 		startTime := time.Now()
-		bodyReturned := false
-		defer func() {
-			r := recover()
+		finish = func(r any, bodyReturned bool) any {
+			if createdMetadata {
+				defer deleteTestMetadata(t)
+			}
 			bodyDuration := time.Since(startTime)
 
 			if execMeta.usesFreshRetryAttemptRuntime {
 				bodyTerminal := r
 				bodyStack := ""
 				if bodyTerminal != nil {
-					bodyStack = utils.GetStacktrace(1)
+					bodyStack = utils.GetStacktrace(deferredCallStackSkip(2))
 				}
 				execMeta.retryAttemptFinalizer = func(result retryAttemptResult) {
 					terminal := bodyTerminal
@@ -849,10 +900,7 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 					logFreshRetryAttemptState("finalize_runm", t, result)
 					finalizeInstrumentedTestExecution(t, execMeta, test, suite, module, result.duration, result.output, terminal, terminalStack, true)
 				}
-				if r != nil {
-					panic(r)
-				}
-				return
+				return r
 			}
 
 			unexpectedTermination := r == nil && processRetryUnexpectedTestTermination(t, bodyReturned)
@@ -862,7 +910,7 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 			}
 			terminalStack := ""
 			if r != nil {
-				terminalStack = utils.GetStacktrace(1)
+				terminalStack = utils.GetStacktrace(deferredCallStackSkip(2))
 			}
 			finalizeInstrumentedTestExecution(t, execMeta, test, suite, module, duration, nil, r, terminalStack, true)
 			if r != nil && !execMeta.hasAdditionalFeatureWrapper {
@@ -870,12 +918,13 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 				if !requestCoverageShutdown(t) {
 					integrations.ExitCiVisibility()
 				}
-				panic(r)
+				return r
 			}
 			if r == nil && !execMeta.hasAdditionalFeatureWrapper {
 				checkModuleAndSuite(module, suite)
 			}
-		}()
+			return nil
+		}
 
 		if tCoverage != nil {
 			// Collect coverage before test execution so we can register a baseline.
@@ -887,13 +936,16 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 		if !execMeta.suppressUserTestBody {
 			openLineCoverageWindow(t, suite, test, execMeta)
 			bindNativeTestContext(t, test)
-			testInfo.originalFunc(t)
+			body = testInfo.originalFunc
 		}
-		bodyReturned = true
+		handedOff = true
+		return body, finish
 	}
 
 	// Register the instrumented func as an internal instrumented func (to avoid double instrumentation)
 	setInstrumentationMetadata(runtime.FuncForPC(reflect.Indirect(reflect.ValueOf(instrumentedFunc)).Pointer()), &instrumentationMetadata{IsInternal: true})
+	// testing's tRunner and the retry runner call the body themselves: see testBodySplit.
+	registerTestBody(instrumentedFunc, prepareTest, false)
 
 	// Get the additional feature wrapper, if any
 	return directTestFunc(testInfo, instrumentedFunc, applyAdditionalFeaturesToTestFunc(instrumentedFunc, &testInfo.commonInfo, nil, wrapperOpts))

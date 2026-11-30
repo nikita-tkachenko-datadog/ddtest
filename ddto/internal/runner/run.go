@@ -553,10 +553,20 @@ func prepare(ctx context.Context, dir string, opts options, runtime Runtime, pro
 		lineCoverageHookRefusal = miniHooksRefusal(listed, replacements, miniGotestingPackage, instrument.ParallelWaitHookRuntimeError)
 	}
 	parallelWait := opts.lineCoverage && plan.mini && lineCoverageHookRefusal == ""
-	rewritten, e := transformTesting(native, replacements, timeoutRefusal == "", parallelWait, debug)
+	// tRunner calls an instrumented test's body itself, so that the test sees
+	// go test's stack, through calls that released runtimes lack.
+	testBodyRefusal := "the SDK runtime"
+	if plan.mini {
+		testBodyRefusal = miniHooksRefusal(listed, replacements, miniGotestingPackage, instrument.TestBodyHookRuntimeError)
+	}
+	rewritten, e := transformTesting(native, replacements, timeoutRefusal == "", parallelWait, testBodyRefusal == "", debug)
 	if e != nil {
 		return plan, e
 	}
+	if testBodyRefusal == "" && !rewritten.TestBody {
+		testBodyRefusal = "testing's tRunner does not call its test function as expected"
+	}
+	debug.printf("test body hook installed=%t reason=%q", rewritten.TestBody, testBodyRefusal)
 	if timeoutRefusal == "" && !rewritten.Timeout {
 		timeoutRefusal = "testing's -timeout alarm does not panic exactly once"
 	}
@@ -605,7 +615,7 @@ func prepare(ctx context.Context, dir string, opts options, runtime Runtime, pro
 	// Orchestrion may introduce SDK imports during compilation. Other builds
 	// need the gate only when the already resolved client graph contains it.
 	plan.sdkCI = plan.mini && (plan.orchestrion || sdkCI)
-	hooks := hooksForRuntime(runtime, rewritten.ParallelStop, rewritten.Timeout, rewritten.ParallelWait)
+	hooks := hooksForRuntime(runtime, rewritten.ParallelStop, rewritten.Timeout, rewritten.ParallelWait, rewritten.TestBody)
 	if plan.sdkCI {
 		if refusal := miniHooksRefusal(listed, replacements, miniTracerPackage, instrument.SDKMirrorRuntimeError); refusal != "" {
 			plan.sdkMirrorDisabled = true
@@ -982,7 +992,7 @@ func runsPackageTests(p *goPackage, opts options, dir, runtimePackage string) bo
 	return selectedTesting || p.ImportPath != "testing" && p.ImportPath != runtimePackage && len(p.TestGoFiles)+len(p.XTestGoFiles) > 0
 }
 
-func transformTesting(native *goPackage, replacements map[string]string, timeout, parallelWait bool, debug *cliDebug) (result instrument.TestingSources, err error) {
+func transformTesting(native *goPackage, replacements map[string]string, timeout, parallelWait, testBody bool, debug *cliDebug) (result instrument.TestingSources, err error) {
 	phase := debug.start("instrument testing")
 	defer func() { phase.finish(err) }()
 	files := map[string][]byte{}
@@ -999,7 +1009,7 @@ func transformTesting(native *goPackage, replacements map[string]string, timeout
 		files[path] = src
 	}
 	// Both Mini and the pinned SDK support fuzz seeds through this hook.
-	result, err = instrument.TransformWithOptions(files, instrument.TestingOptions{Timeout: timeout, ParallelWait: parallelWait})
+	result, err = instrument.TransformWithOptions(files, instrument.TestingOptions{Timeout: timeout, ParallelWait: parallelWait, TestBody: testBody})
 	if err != nil {
 		return result, err
 	}

@@ -302,7 +302,7 @@ func (c *bazelCompile) testing() error {
 		return err
 	}
 	c.replace(rewritten.Files, index)
-	c.added["zz_dd_ci_visibility_hooks.go"] = instrument.MiniHooks(rewritten.ParallelStop, rewritten.Timeout, rewritten.ParallelWait)
+	c.added["zz_dd_ci_visibility_hooks.go"] = instrument.MiniHooks(rewritten.ParallelStop, rewritten.Timeout, rewritten.ParallelWait, rewritten.TestBody)
 	if exitHook {
 		c.added["zz_dd_ci_visibility_exit.go"] = instrument.ExitHook
 	}

@@ -630,7 +630,7 @@ func wrapWithAdditionalFeatureMetadata(f func(*testing.T), meta *additionalFeatu
 		}
 	}
 	setInstrumentationMetadata(runtime.FuncForPC(reflect.ValueOf(wrapper).Pointer()), &instrumentationMetadata{IsInternal: true})
-	return wrapper
+	return withMetadataWrapperBody(wrapper, f, meta, suppressParentRetryMetadata, skipAfterRun)
 }
 
 // applyAdditionalFeaturesToTestFunc applies all the additional features as wrapper of a func(*testing.T).

@@ -138,14 +138,14 @@ func TestTimeoutHookMatchesMiniRegistration(t *testing.T) {
 	if err := TimeoutHookRuntimeError(sources); err != nil {
 		t.Fatal(err)
 	}
-	hook, err := sourceDeclarations(map[string][]byte{"hooks.go": []byte(MiniHooks(false, true, false))})
+	hook, err := sourceDeclarations(map[string][]byte{"hooks.go": []byte(MiniHooks(false, true, false, false))})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !hook["func __dd_civisibility_instrumentTestTimeout(string) string"] || !hook["var __dd_civisibility_testingHookTestTimeout func(string) string"] || !hook["linkname __dd_civisibility_testingHookTestTimeout github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting.testingHookTestTimeout"] {
 		t.Error("the timeout hook does not read Mini's gotesting.testingHookTestTimeout")
 	}
-	if _, without := sourceDeclarations(map[string][]byte{"hooks.go": []byte(MiniHooks(false, false, false))}); without != nil || strings.Contains(MiniHooks(false, false, false), "TestTimeout") {
+	if _, without := sourceDeclarations(map[string][]byte{"hooks.go": []byte(MiniHooks(false, false, false, false))}); without != nil || strings.Contains(MiniHooks(false, false, false, false), "TestTimeout") {
 		t.Error("the timeout hook is declared without the alarm's edit")
 	}
 }

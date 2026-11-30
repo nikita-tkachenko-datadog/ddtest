@@ -199,7 +199,49 @@ func runFreshRetryAttemptOwner(attempt *retryAttemptRoot, target func(*testing.T
 		}
 	}()
 
-	runRetryAttemptBody(attempt, t, target)
+	if split := takeTestBody(target); split != nil {
+		// The body runs from this frame, the attempt's runner, as tRunner runs
+		// a test's: see testBodySplit. The first deferred call records how
+		// the body or its finish ended, as runRetryAttemptBody does.
+		returned := false
+		defer func() {
+			if returned {
+				return
+			}
+			if recovered := recover(); recovered != nil {
+				attempt.appendTerminal(retryAttemptTerminal{kind: retryAttemptTerminalBodyPanic, value: recovered, stack: attempt.captureStack()})
+				panic(recovered)
+			}
+			switch {
+			case retryAttemptTestFinished(t, attempt.layout) && t.Skipped():
+				attempt.appendTerminal(retryAttemptTerminal{kind: retryAttemptTerminalBodySkipNow})
+			case retryAttemptTestFinished(t, attempt.layout) && t.Failed():
+				attempt.appendTerminal(retryAttemptTerminal{kind: retryAttemptTerminalBodyFailNow})
+			default:
+				attempt.appendTerminal(retryAttemptTerminal{kind: retryAttemptTerminalBodyGoexit, value: errRetryAttemptNilPanicOrGoexit, stack: attempt.captureStack()})
+			}
+		}()
+		body, finish := split(t)
+		bodyEnded := false
+		defer func() {
+			if !bodyEnded {
+				bodyEnded = true
+				if p := finish(recover(), false); p != nil {
+					panic(p)
+				}
+			}
+		}()
+		if body != nil {
+			body(t)
+		}
+		bodyEnded = true
+		if p := finish(nil, true); p != nil {
+			panic(p)
+		}
+		returned = true
+	} else {
+		runRetryAttemptBody(attempt, t, target)
+	}
 	mu := fieldPtr[sync.RWMutex](base, layout.common.mu)
 	mu.Lock()
 	*fieldPtr[bool](base, layout.common.finished) = true

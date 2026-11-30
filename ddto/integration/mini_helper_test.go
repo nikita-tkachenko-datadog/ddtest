@@ -7,12 +7,11 @@ import (
 	"testing"
 )
 
-// A top-level test's instrumented function marks itself with t.Helper only
-// when a wrapper calls it: when tRunner calls it directly, the mark changes no
-// location that testing reports, except at the stack depth that ADAPTATIONS.md
-// describes. A test that calls t.Helper itself reaches
-// that function's frame through its logs, cleanups and skips; with retries, a
-// wrapper calls the function, and the report goes past its frame.
+// A test that calls t.Helper itself reports, through its logs, cleanups,
+// skips and subtests, the locations that go test reports: tRunner calls the
+// test's body, so testing walks the same frames. With retries, the retry
+// runner's attempt owner calls the body, and the report stops at its frame,
+// as ADAPTATIONS.md describes.
 func TestMiniHelperMarksKeepLocations(t *testing.T) {
 	driver := sharedDriver(t, "..")
 	dir := t.TempDir()
@@ -58,32 +57,51 @@ func TestHelperCall(t *testing.T) { logHelper(t) }
 	if code != 0 {
 		t.Fatalf("compile: %s\n%s", out, stderr)
 	}
-	location := func(function string) string {
-		for _, site := range adaptedMiniCallSites {
-			if site.function == function {
-				return path.Base(site.mini)
-			}
-		}
-		t.Fatalf("no adapted call site for %s", function)
-		return ""
+	plainBin := filepath.Join(t.TempDir(), executableName("plain.test"))
+	out, stderr, code = command(t, dir, testEnv("GOWORK=off"), "go", "test", "-c", "-o", plainBin, ".")
+	if code != 0 {
+		t.Fatalf("plain compile: %s\n%s", out, stderr)
 	}
-	direct := location("integrations/gotesting.(*M).executeInternalTest.func1")
-	subtest := location("integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1.1")
+	out, stderr, code = command(t, dir, testEnv("GOWORK=off"), plainBin, "-test.v")
+	if code != 0 {
+		t.Fatalf("plain run: %s\n%s", out, stderr)
+	}
+	plain := map[string]string{"self": "", "cleanup": "", "skipped": "", "sub": "", "helper": ""}
+	for _, line := range strings.Split(out, "\n") {
+		location, message, ok := strings.Cut(strings.TrimSpace(line), ": ")
+		if _, known := plain[message]; ok && known && strings.HasPrefix(location, "helper_test.go:") {
+			plain[message] = location
+		}
+	}
+	for message, location := range plain {
+		if location == "" {
+			t.Fatalf("plain go test reported no location for %q\n%s", message, out)
+		}
+	}
+	owner := ""
+	for _, site := range adaptedMiniCallSites {
+		if site.function == "integrations/gotesting.runFreshRetryAttemptOwner" && site.miniCall == "body(t)" {
+			owner = path.Base(site.mini)
+		}
+	}
+	if owner == "" {
+		t.Fatal("no adapted call site for the attempt owner's call of a body")
+	}
 	for _, tc := range []struct {
 		name  string
 		retry bool
-		frame string
+		want  map[string]string
 	}{
-		{"direct", false, direct},
-		{"retry-wrapper", true, location("integrations/gotesting.runRetryAttemptBody")},
+		{"direct", false, plain},
+		{"retry-wrapper", true, map[string]string{"self": owner, "cleanup": owner, "skipped": owner, "sub": owner, "helper": plain["helper"]}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := executeProfile(t, dir, bin, []string{"-test.v"}, true, tc.retry, "")
 			if got.code != 0 || len(got.events) == 0 {
 				t.Fatalf("exit %d with %d events\n%s\n%s", got.code, len(got.events), got.out, got.stderr)
 			}
-			for _, want := range []string{tc.frame + ": self", tc.frame + ": cleanup", tc.frame + ": skipped", subtest + ": sub", "helper_test.go:33: helper"} {
-				if !strings.Contains(got.out, "    "+want+"\n") {
+			for message, location := range tc.want {
+				if want := "    " + location + ": " + message + "\n"; !strings.Contains(got.out, want) {
 					t.Fatalf("missing %q\n%s", want, got.out)
 				}
 			}

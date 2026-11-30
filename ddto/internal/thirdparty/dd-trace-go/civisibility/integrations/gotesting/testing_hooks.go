@@ -42,6 +42,15 @@ var testingHookParallel func(*testing.T) bool = instrumentTestingParallel
 //go:linkname testingHookParallelWait
 var testingHookParallelWait func(*testing.T) func() = instrumentTestingParallelWait
 
+//go:linkname testingHookTRunBody
+var testingHookTRunBody func(func(*testing.T)) func(*testing.T) = instrumentTestingTRunBody
+
+//go:linkname testingHookTRunEnd
+var testingHookTRunEnd func(func(*testing.T)) = instrumentTestingTRunEnd
+
+//go:linkname testingHookTBody
+var testingHookTBody func(*testing.T, func(*testing.T)) (func(*testing.T), func(any, bool) any) = instrumentTestingTBody
+
 //go:linkname testingHookBFunc
 var testingHookBFunc func(*testing.B, string, func(*testing.B)) (string, func(*testing.B)) = instrumentTestingBFunc
 

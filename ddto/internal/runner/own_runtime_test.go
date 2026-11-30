@@ -28,6 +28,8 @@ func TestMiniRuntimePassesEveryRuntimeCheck(t *testing.T) {
 		"ExitHookRuntimeError":            {"integrations", instrument.ExitHookRuntimeError},
 		"PanicHookRuntimeError":           {"integrations", instrument.PanicHookRuntimeError},
 		"TimeoutHookRuntimeError":         {"integrations/gotesting", instrument.TimeoutHookRuntimeError},
+		"ParallelWaitHookRuntimeError":    {"integrations/gotesting", instrument.ParallelWaitHookRuntimeError},
+		"TestBodyHookRuntimeError":        {"integrations/gotesting", instrument.TestBodyHookRuntimeError},
 		"SessionRuntimeError":             {"utils", instrument.SessionRuntimeError},
 		"FileCoverageRuntimeError":        {"integrations/gotesting/coverage", instrument.FileCoverageRuntimeError},
 		"FileCoverageContextRuntimeError": {"integrations/gotesting/coverage", instrument.FileCoverageContextRuntimeError},

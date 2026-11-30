@@ -140,11 +140,16 @@ func canonicalMiniEvents(events []string) []string {
 	return out
 }
 
+// canonicalMiniStack canonicalizes a stack as utils.GetStacktrace writes it:
+// a function line and a tab-indented location line for each frame, innermost
+// first.
 func canonicalMiniStack(stack string) string {
 	lines := strings.Split(stack, "\n")
+	sdkLines := map[int]bool{}
 	for i, line := range lines {
 		for _, prefix := range []string{"github.com/DataDog/dd-trace-go/v2/internal/civisibility/", "github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/"} {
 			if strings.HasPrefix(line, prefix) {
+				sdkLines[i] = strings.HasPrefix(prefix, "github.com/DataDog/dd-trace-go/")
 				lines[i] = "ci-runtime/" + strings.TrimPrefix(line, prefix)
 				if i+1 < len(lines) {
 					for _, sourceRoot := range []string{"/internal/civisibility/", "/internal/thirdparty/dd-trace-go/civisibility/"} {
@@ -162,20 +167,101 @@ func canonicalMiniStack(stack string) string {
 			}
 		}
 	}
-	return strings.Join(lines, "\n")
+	var frames []stackFrame
+	var starts []int
+	for i := 0; i+1 < len(lines); i++ {
+		if lines[i] != "" && !strings.HasPrefix(lines[i], "\t") && strings.HasPrefix(lines[i+1], "\t") {
+			frames = append(frames, stackFrame{
+				function: strings.TrimPrefix(lines[i], "ci-runtime/"),
+				location: strings.TrimPrefix(lines[i+1], "\tinternal/civisibility/"),
+				sdk:      sdkLines[i],
+			})
+			starts = append(starts, i)
+			i++
+		}
+	}
+	dropped := map[int]bool{}
+	for frame, drop := range sdkSplitFrames(frames, false) {
+		if drop {
+			dropped[starts[frame]], dropped[starts[frame]+1] = true, true
+		}
+	}
+	var kept []string
+	for i, line := range lines {
+		if !dropped[i] {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
 }
 
-// These calls moved with cleanup-aware shutdown and the fuzz lifecycle port. Match
-// both the function and its exact location; other frames stay strict.
-var adaptedMiniCallSites = []struct{ function, mini, sdk string }{
-	{"integrations/gotesting.applyAdditionalFeaturesToTestFunc.func2", "integrations/gotesting/instrumentation.go:779", "integrations/gotesting/instrumentation.go:775"},
-	{"integrations/gotesting.runTestWithRetry", "integrations/gotesting/instrumentation.go:1015", "integrations/gotesting/instrumentation.go:1011"},
-	{"integrations/gotesting.runRetryAttemptCapabilityFallback", "integrations/gotesting/instrumentation.go:1142", "integrations/gotesting/instrumentation.go:1138"},
-	{"integrations/gotesting.(*M).executeInternalTest.func1", "integrations/gotesting/testing.go:885", "integrations/gotesting/testing.go:864"},
-	{"integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1.1", "integrations/gotesting/instrumentation_orchestrion.go:434", "integrations/gotesting/instrumentation_orchestrion.go:424"},
-	{"integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1", "integrations/gotesting/instrumentation_orchestrion.go:440", "integrations/gotesting/instrumentation_orchestrion.go:430"},
-	{"integrations/gotesting.runRetryAttemptBody", "integrations/gotesting/retry_attempt_runner.go:452", "integrations/gotesting/retry_attempt_runner.go:452"},
-	{"integrations/gotesting.runFreshRetryAttemptOwner", "integrations/gotesting/retry_attempt_runner.go:202", "integrations/gotesting/retry_attempt_runner.go:202"},
+// These calls moved with cleanup-aware shutdown, the fuzz lifecycle port and
+// the split of test functions. Match both the function and its exact
+// location; other frames stay strict. miniCall and sdkCall are the calls at
+// those lines.
+//
+// Where testing's tRunner or the retry runner's attempt owner (runner) calls
+// an instrumented test function, the function runs up to the user's body and
+// the runner calls the body itself. The SDK frames of the closures that call
+// the body there (split) are not in Mini's stacks; see sdkSplitFrames.
+type adaptedCallSite struct {
+	function, mini, miniCall, sdk, sdkCall string
+	split, runner                          bool
+}
+
+var adaptedMiniCallSites = []adaptedCallSite{
+	{function: "integrations/gotesting.applyAdditionalFeaturesToTestFunc.func2", mini: "integrations/gotesting/instrumentation.go:779", miniCall: "runTestWithRetry(&runTestWithRetryOptions{", sdk: "integrations/gotesting/instrumentation.go:775", sdkCall: "runTestWithRetry(&runTestWithRetryOptions{"},
+	{function: "integrations/gotesting.runTestWithRetry", mini: "integrations/gotesting/instrumentation.go:1015", miniCall: "runRetryAttemptCapabilityFallback(options, \"selected_subtest_fresh_layout_unavailable\")", sdk: "integrations/gotesting/instrumentation.go:1011", sdkCall: "runRetryAttemptCapabilityFallback(options, \"selected_subtest_fresh_layout_unavailable\")"},
+	{function: "integrations/gotesting.runRetryAttemptCapabilityFallback", mini: "integrations/gotesting/instrumentation.go:1142", miniCall: "options.targetFunc(options.t)", sdk: "integrations/gotesting/instrumentation.go:1138", sdkCall: "options.targetFunc(options.t)"},
+	{function: "integrations/gotesting.(*M).executeInternalTest.func1", mini: "integrations/gotesting/testing.go:752", miniCall: "body(t)", sdk: "integrations/gotesting/testing.go:864", sdkCall: "testInfo.originalFunc(t)", split: true},
+	{function: "integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1.1", mini: "integrations/gotesting/instrumentation_orchestrion.go:283", miniCall: "body(currentT)", sdk: "integrations/gotesting/instrumentation_orchestrion.go:424", sdkCall: "f(currentT)", split: true},
+	{function: "integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1", mini: "integrations/gotesting/instrumentation_orchestrion.go:501", miniCall: "wrappedFunc(t)", sdk: "integrations/gotesting/instrumentation_orchestrion.go:430", sdkCall: "wrappedFunc(t)", split: true},
+	{function: "integrations/gotesting.wrapWithAdditionalFeatureMetadata.func1", mini: "integrations/gotesting/instrumentation.go:617", miniCall: "f(t)", sdk: "integrations/gotesting/instrumentation.go:614", sdkCall: "f(t)", split: true},
+	{function: "integrations/gotesting.runRetryAttemptBody", mini: "integrations/gotesting/retry_attempt_runner.go:494", miniCall: "target(t)", sdk: "integrations/gotesting/retry_attempt_runner.go:452", sdkCall: "target(t)", split: true},
+	{function: "integrations/gotesting.runFreshRetryAttemptOwner", mini: "integrations/gotesting/retry_attempt_runner.go:243", miniCall: "runRetryAttemptBody(attempt, t, target)", sdk: "integrations/gotesting/retry_attempt_runner.go:202", sdkCall: "runRetryAttemptBody(attempt, t, target)", runner: true},
+	{function: "integrations/gotesting.runFreshRetryAttemptOwner", mini: "integrations/gotesting/retry_attempt_runner.go:235", miniCall: "body(t)", sdk: "integrations/gotesting/retry_attempt_runner.go:202", sdkCall: "runRetryAttemptBody(attempt, t, target)", runner: true},
+}
+
+// A stackFrame is a frame of a canonical stack, with its function and
+// location relative to the runtime's namespace and source root. function is
+// empty in a list of locations, such as Testify's assertion traces.
+type stackFrame struct {
+	function, location string
+	// sdk is set for the pinned SDK's frames.
+	sdk bool
+}
+
+// sdkSplitFrames reports which of frames, innermost first, are SDK frames
+// that Mini's split of test functions removes: a split call site whose caller
+// is a runner or another such frame. Mini's own frames stay, so an extra
+// frame in Mini's stack still fails a comparison. endsAtRunner is for a list
+// that ends at the frame a runner calls, as Testify's assertion traces stop
+// before tRunner.
+func sdkSplitFrames(frames []stackFrame, endsAtRunner bool) []bool {
+	drop := make([]bool, len(frames))
+	for i := len(frames) - 1; i >= 0; i-- {
+		calledByRunner := endsAtRunner
+		if i+1 < len(frames) {
+			calledByRunner = drop[i+1] || runnerFrame(frames[i+1])
+		}
+		drop[i] = frames[i].sdk && calledByRunner && atSDKCallSite(frames[i], func(site adaptedCallSite) bool { return site.split })
+	}
+	return drop
+}
+
+func runnerFrame(frame stackFrame) bool {
+	return frame.function == "testing.tRunner" || atSDKCallSite(frame, func(site adaptedCallSite) bool { return site.runner })
+}
+
+// atSDKCallSite reports whether frame is at the SDK location of a call site
+// that selected accepts.
+func atSDKCallSite(frame stackFrame, selected func(adaptedCallSite) bool) bool {
+	for _, site := range adaptedMiniCallSites {
+		if selected(site) && frame.location == site.sdk && (frame.function == "" || frame.function == site.function) {
+			return true
+		}
+	}
+	return false
 }
 
 // Keep the strict exception table tied to actual user-body calls. A moved call
@@ -186,24 +272,10 @@ func TestAdaptedMiniBodyCallSitesMatchSource(t *testing.T) {
 	if code != 0 || json.Unmarshal([]byte(out), &module) != nil || module.Version != sdkVersion || module.Dir == "" {
 		t.Fatalf("SDK source unavailable or unpinned: %s\n%s", out, stderr)
 	}
-	calls := map[string]string{
-		"integrations/gotesting.applyAdditionalFeaturesToTestFunc.func2":         "runTestWithRetry(&runTestWithRetryOptions{",
-		"integrations/gotesting.runTestWithRetry":                                "runRetryAttemptCapabilityFallback(options, \"selected_subtest_fresh_layout_unavailable\")",
-		"integrations/gotesting.runRetryAttemptCapabilityFallback":               "options.targetFunc(options.t)",
-		"integrations/gotesting.(*M).executeInternalTest.func1":                  "testInfo.originalFunc(t)",
-		"integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1.1": "f(currentT)",
-		"integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1":   "wrappedFunc(t)",
-		"integrations/gotesting.runRetryAttemptBody":                             "target(t)",
-		"integrations/gotesting.runFreshRetryAttemptOwner":                       "runRetryAttemptBody(attempt, t, target)",
-	}
 	for _, site := range adaptedMiniCallSites {
-		call, selected := calls[site.function]
-		if !selected {
-			continue
-		}
-		for _, source := range []struct{ root, location string }{
-			{filepath.Join("..", "internal", "thirdparty", "dd-trace-go", "civisibility"), site.mini},
-			{filepath.Join(module.Dir, "internal", "civisibility"), site.sdk},
+		for _, source := range []struct{ root, location, call string }{
+			{filepath.Join("..", "internal", "thirdparty", "dd-trace-go", "civisibility"), site.mini, site.miniCall},
+			{filepath.Join(module.Dir, "internal", "civisibility"), site.sdk, site.sdkCall},
 		} {
 			name, number, ok := strings.Cut(source.location, ":")
 			line, err := strconv.Atoi(number)
@@ -215,8 +287,8 @@ func TestAdaptedMiniBodyCallSitesMatchSource(t *testing.T) {
 				t.Fatal(err)
 			}
 			lines := strings.Split(string(data), "\n")
-			if line < 1 || line > len(lines) || strings.TrimSpace(lines[line-1]) != call {
-				t.Fatalf("%s at %s no longer points to %s", source.location, source.root, call)
+			if line < 1 || line > len(lines) || strings.TrimSpace(lines[line-1]) != source.call {
+				t.Fatalf("%s at %s no longer points to %s", source.location, source.root, source.call)
 			}
 		}
 	}
@@ -244,15 +316,55 @@ func canonicalMiniAssertionLocation(location string) string {
 
 func TestCanonicalMiniStackMapsOnlyAdaptedCallSite(t *testing.T) {
 	sdk := "github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting.(*M).executeInternalTest.func1\n\t/sdk/internal/civisibility/integrations/gotesting/testing.go:864\nexample.com/app.TestFailure\n\t/work/app_test.go:17"
-	mini := "github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting.(*M).executeInternalTest.func1\n\t/poc/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting/testing.go:885\nexample.com/app.TestFailure\n\t/work/app_test.go:17"
+	mini := "github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting.(*M).executeInternalTest.func1\n\t/poc/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting/testing.go:752\nexample.com/app.TestFailure\n\t/work/app_test.go:17"
 	want := canonicalMiniStack(sdk)
 	if canonicalMiniStack(mini) != want {
 		t.Fatal("adapted call site was not mapped to the pinned SDK")
 	}
-	for _, changed := range []string{strings.ReplaceAll(mini, "testing.go:885", "testing.go:886"), strings.ReplaceAll(mini, "app_test.go:17", "app_test.go:18"), strings.ReplaceAll(mini, "executeInternalTest.func1", "executeInternalTest.func2")} {
+	for _, changed := range []string{strings.ReplaceAll(mini, "testing.go:752", "testing.go:753"), strings.ReplaceAll(mini, "app_test.go:17", "app_test.go:18"), strings.ReplaceAll(mini, "executeInternalTest.func1", "executeInternalTest.func2")} {
 		if canonicalMiniStack(changed) == want {
 			t.Fatal("canonicalization hid a different location or function")
 		}
+	}
+}
+
+// The SDK's split frames go where a runner calls them; Mini's frames stay.
+func TestCanonicalMiniStackDropsSDKSplitFrames(t *testing.T) {
+	sdkFrame := func(function, location string) string {
+		return "github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting." + function + "\n\t/sdk/internal/civisibility/integrations/gotesting/" + location + "\n"
+	}
+	miniFrame := func(function, location string) string {
+		return "github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting." + function + "\n\t/poc/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting/" + location + "\n"
+	}
+	test := "example.com/app.TestFailure\n\t/work/app_test.go:17\n"
+	subtest := "example.com/app.TestFailure.func1\n\t/work/app_test.go:21\n"
+	tRunner := "testing.tRunner\n\t/goroot/src/testing/testing.go:1792\n"
+	goexit := "runtime.goexit\n\t/goroot/src/runtime/asm_arm64.s:1268\n"
+	runSubtest := sdkFrame("instrumentTestingTFuncWithSourceOptions.func1.1", "instrumentation_orchestrion.go:424")
+	instrumentedSubtest := sdkFrame("instrumentTestingTFuncWithSourceOptions.func1", "instrumentation_orchestrion.go:430")
+	instrumentedTest := sdkFrame("(*M).executeInternalTest.func1", "testing.go:864")
+	for _, c := range []struct{ name, sdk, mini string }{
+		{"test", test + instrumentedTest + tRunner + goexit, test + tRunner + goexit},
+		{"subtest", subtest + runSubtest + instrumentedSubtest + tRunner, subtest + tRunner},
+		{"metadata wrapper", subtest + runSubtest + sdkFrame("wrapWithAdditionalFeatureMetadata.func1", "instrumentation.go:614") + instrumentedSubtest + tRunner, subtest + tRunner},
+		{"retry attempt", test + instrumentedTest + sdkFrame("runRetryAttemptBody", "retry_attempt_runner.go:452") + sdkFrame("runFreshRetryAttemptOwner", "retry_attempt_runner.go:202") + goexit,
+			test + miniFrame("runFreshRetryAttemptOwner", "retry_attempt_runner.go:235") + goexit},
+		{"retry wrapper of a subtest",
+			subtest + runSubtest + sdkFrame("runRetryAttemptCapabilityFallback", "instrumentation.go:1138") + sdkFrame("runTestWithRetry", "instrumentation.go:1011") + sdkFrame("applyAdditionalFeaturesToTestFunc.func2", "instrumentation.go:775") + instrumentedSubtest + tRunner,
+			subtest + miniFrame("instrumentTestingTFuncWithSourceOptions.func1.1", "instrumentation_orchestrion.go:283") + miniFrame("runRetryAttemptCapabilityFallback", "instrumentation.go:1142") + miniFrame("runTestWithRetry", "instrumentation.go:1015") + miniFrame("applyAdditionalFeaturesToTestFunc.func2", "instrumentation.go:779") + tRunner},
+	} {
+		if got, want := canonicalMiniStack(c.mini), canonicalMiniStack(c.sdk); got != want {
+			t.Errorf("%s: Mini's stack differs from the SDK's without its split frames:\n%s\n%s", c.name, got, want)
+		}
+	}
+	unsplit := test + miniFrame("(*M).executeInternalTest.func1", "testing.go:752") + tRunner + goexit
+	if canonicalMiniStack(unsplit) == canonicalMiniStack(test+instrumentedTest+tRunner+goexit) {
+		t.Error("an extra frame of Mini's was hidden")
+	}
+	// A fuzz seed's instrumented function is not called by a runner.
+	seed := subtest + instrumentedSubtest + sdkFrame("instrumentTestingFuzzFunc.func1", "instrumentation_orchestrion.go:168") + tRunner
+	if !strings.Contains(canonicalMiniStack(seed), "instrumentation_orchestrion.go:430") {
+		t.Error("dropped an SDK frame that no runner calls")
 	}
 }
 
@@ -444,8 +556,8 @@ func TestCanonicalMiniCallSitesRetainOtherLocations(t *testing.T) {
 		function  string
 		mini, sdk int
 	}{
-		{"instrumentTestingTFuncWithSourceOptions.func1.1", 434, 424},
-		{"instrumentTestingTFuncWithSourceOptions.func1", 440, 430},
+		{"instrumentTestingTFuncWithSourceOptions.func1.1", 283, 424},
+		{"instrumentTestingTFuncWithSourceOptions.func1", 501, 430},
 	} {
 		function := "integrations/gotesting." + site.function
 		location := fmt.Sprintf("integrations/gotesting/instrumentation_orchestrion.go:%d", site.mini)
@@ -478,23 +590,61 @@ func TestTestifyMovedCallSitesInFormattedDiagnostics(t *testing.T) {
 	file := "integrations/gotesting/instrumentation_orchestrion.go:"
 	sdk := "test panicked: fixture\n    goroutine 12 [running]:\n    github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1(0x123)\n    \t" + sdkPrefix + file + "430 +0x123\n"
 	mini := strings.ReplaceAll(sdk, "github.com/DataDog/dd-trace-go/v2/internal/civisibility/", "github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/")
-	mini = strings.ReplaceAll(strings.ReplaceAll(mini, sdkPrefix, miniPrefix), file+"430", file+"440")
+	mini = strings.ReplaceAll(strings.ReplaceAll(mini, sdkPrefix, miniPrefix), file+"430", file+"501")
 	if canonicalTestifyDiagnostic(sdk) != canonicalTestifyDiagnostic(mini) {
 		t.Error("indented stack mapping lost")
 	}
-	sdk = "\n\tError Trace:\t/work/app_test.go:18\n\t            \t\t\t\t" + sdkPrefix + file + "430\n\tError:      \tfixture failed"
-	mini = strings.ReplaceAll(strings.ReplaceAll(sdk, sdkPrefix, miniPrefix), file+"430", file+"440")
+	retry := "integrations/gotesting/instrumentation.go:"
+	sdk = "\n\tError Trace:\t/work/app_test.go:18\n\t            \t\t\t\t" + sdkPrefix + retry + "1011\n\tError:      \tfixture failed"
+	mini = strings.ReplaceAll(strings.ReplaceAll(sdk, sdkPrefix, miniPrefix), retry+"1011", retry+"1015")
 	if canonicalTestifyDiagnostic(sdk) != canonicalTestifyDiagnostic(mini) {
 		t.Error("formatted assertion source mapping lost")
 	}
-	for _, changed := range []string{strings.ReplaceAll(mini, file+"440", file+"441"), strings.ReplaceAll(mini, "app_test.go:18", "app_test.go:19"), strings.ReplaceAll(mini, "fixture failed", "different failure")} {
+	for _, changed := range []string{strings.ReplaceAll(mini, retry+"1015", retry+"1016"), strings.ReplaceAll(mini, "app_test.go:18", "app_test.go:19"), strings.ReplaceAll(mini, "fixture failed", "different failure")} {
 		if canonicalTestifyDiagnostic(sdk) == canonicalTestifyDiagnostic(changed) {
 			t.Error("formatted assertion erased a real difference")
 		}
 	}
-	text := "message references " + miniPrefix + file + "440"
-	if !strings.Contains(canonicalTestifyDiagnostic(text), file+"440") {
+	text := "message references " + miniPrefix + file + "501"
+	if !strings.Contains(canonicalTestifyDiagnostic(text), file+"501") {
 		t.Error("rewrote arbitrary message text")
+	}
+}
+
+// The SDK's split frames go from Testify's stacks and assertion traces where
+// a runner calls them; Mini's frames stay.
+func TestTestifyDiagnosticsDropSDKSplitFrames(t *testing.T) {
+	sdkFrame := func(function, line string) string {
+		return "    github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting." + function + "(0x123)\n    \t/sdk/internal/civisibility/integrations/gotesting/instrumentation_orchestrion.go:" + line + " +0x123\n"
+	}
+	miniFrame := func(function, line string) string {
+		return "    github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting." + function + "(0x123)\n    \t/poc/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting/instrumentation_orchestrion.go:" + line + " +0x123\n"
+	}
+	head := "test panicked: fixture\n    goroutine 12 [running]:\n    example.com/app.TestFailure.func1(0x123)\n    \t/work/app_test.go:21 +0x1f\n"
+	tail := "    testing.tRunner(0x1, 0x2)\n    \t/goroot/src/testing/testing.go:1792 +0x123\n    created by testing.(*T).Run in goroutine 1\n    \t/goroot/src/testing/testing.go:1851 +0x123\n"
+	sdkStack := head + sdkFrame("instrumentTestingTFuncWithSourceOptions.func1.1", "424") + sdkFrame("instrumentTestingTFuncWithSourceOptions.func1", "430") + tail
+	if got, want := canonicalTestifyDiagnostic(head+tail), canonicalTestifyDiagnostic(sdkStack); got != want {
+		t.Errorf("Mini's stack differs from the SDK's without its split frames:\n%s\n%s", got, want)
+	}
+	unsplit := head + miniFrame("instrumentTestingTFuncWithSourceOptions.func1.1", "283") + miniFrame("instrumentTestingTFuncWithSourceOptions.func1", "501") + tail
+	if canonicalTestifyDiagnostic(unsplit) == canonicalTestifyDiagnostic(sdkStack) {
+		t.Error("Mini's frames were dropped from a stack")
+	}
+
+	traceLine := "\n\t            \t\t\t\t/sdk/internal/civisibility/integrations/gotesting/instrumentation_orchestrion.go:"
+	sdkTrace := "\n\tError Trace:\t/work/app_test.go:21" + traceLine + "424" + traceLine + "430\n\tError:      \tfixture failed"
+	miniTrace := "\n\tError Trace:\t/work/app_test.go:21\n\tError:      \tfixture failed"
+	if got, want := canonicalTestifyDiagnostic(miniTrace), canonicalTestifyDiagnostic(sdkTrace); got != want {
+		t.Errorf("Mini's assertion trace differs from the SDK's without its split frames:\n%q\n%q", got, want)
+	}
+	unsplitTrace := strings.NewReplacer("/sdk/internal/civisibility/", "/poc/internal/thirdparty/dd-trace-go/civisibility/", ".go:424", ".go:283", ".go:430", ".go:501").Replace(sdkTrace)
+	if canonicalTestifyDiagnostic(unsplitTrace) == canonicalTestifyDiagnostic(sdkTrace) {
+		t.Error("Mini's frames were dropped from an assertion trace")
+	}
+	// A fuzz seed's instrumented function is not called by a runner.
+	seed := strings.Replace(sdkTrace, "\n\tError:", traceLine+"168\n\tError:", 1)
+	if !strings.Contains(canonicalTestifyDiagnostic(seed), "instrumentation_orchestrion.go:430") {
+		t.Error("dropped an SDK frame that no runner calls")
 	}
 }
 

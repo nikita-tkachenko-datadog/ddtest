@@ -32,7 +32,7 @@ func TestTransformParallelWait(t *testing.T) {
 		if calls != want {
 			t.Fatalf("parallel wait %t: %d deferred hook calls, want %d", parallelWait, calls, want)
 		}
-		hooks := MiniHooks(edited.ParallelStop, edited.Timeout, edited.ParallelWait)
+		hooks := MiniHooks(edited.ParallelStop, edited.Timeout, edited.ParallelWait, edited.TestBody)
 		if got := strings.Contains(hooks, miniParallelWaitHook.Call); got != parallelWait {
 			t.Fatalf("parallel wait %t: hooks declare it: %t", parallelWait, got)
 		}

@@ -117,6 +117,17 @@ var miniTestingHooks = []miniHook{
 // once the wait ends.
 var miniParallelWaitHook = testingHook("__dd_civisibility_instrumentTestingParallelWait", "testingHookParallelWait", []string{"*T"}, []string{"func()"}, "func(*testing.T) func()", "func() {}")
 
+// miniTestBodyHooks are the calls of the TestBody edits. T.Run instruments a
+// subtest with the first and releases it with the second, and tRunner asks
+// the third for the body of the test that it runs: Mini returns the body and
+// the function that finishes the test, or no function, and tRunner then calls
+// its own. See TestingOptions.TestBody.
+var miniTestBodyHooks = []miniHook{
+	testingHook("__dd_civisibility_instrumentTestingTRunBody", "testingHookTRunBody", []string{"func(*T)"}, []string{"func(*T)"}, "func(func(*testing.T)) func(*testing.T)", "a0"),
+	testingHook("__dd_civisibility_instrumentTestingTRunEnd", "testingHookTRunEnd", []string{"func(*T)"}, nil, "func(func(*testing.T))", ""),
+	testingHook("__dd_civisibility_instrumentTestingTBody", "testingHookTBody", []string{"*T", "func(*T)"}, []string{"func(*T)", "func(any, bool) any"}, "func(*testing.T, func(*testing.T)) (func(*testing.T), func(any, bool) any)", "nil, nil"),
+}
+
 // miniTimeoutHook is TimeoutHook's call: the alarm's panic keeps its message.
 var miniTimeoutHook = testingHook("__dd_civisibility_instrumentTestTimeout", "testingHookTestTimeout", []string{"string"}, []string{"string"}, "func(string) string", "a0")
 
@@ -133,9 +144,10 @@ var miniGoleakHook = miniHook{Local: GoleakHookName, Package: miniCIDeliveryPack
 
 // MiniHooks returns testing's hooks for Mini. parallelStop reports that
 // testing declares the counter Mini's in-process retries must balance,
-// timeout that its -timeout alarm calls Mini, and parallelWait that T.Parallel
-// calls the line coverage hook.
-func MiniHooks(parallelStop, timeout, parallelWait bool) string {
+// timeout that its -timeout alarm calls Mini, parallelWait that T.Parallel
+// calls the line coverage hook, and testBody that tRunner and T.Run call the
+// test body hooks.
+func MiniHooks(parallelStop, timeout, parallelWait, testBody bool) string {
 	var b strings.Builder
 	b.WriteString("package testing\nimport (\n\t\"sync/atomic\"\n\t_ \"unsafe\"\n)\n")
 	b.WriteString(MiniOrchestrionMark)
@@ -150,6 +162,11 @@ func MiniHooks(parallelStop, timeout, parallelWait bool) string {
 	}
 	if parallelWait {
 		b.WriteString(miniParallelWaitHook.source())
+	}
+	if testBody {
+		for _, h := range miniTestBodyHooks {
+			b.WriteString(h.source())
+		}
 	}
 	return b.String()
 }
@@ -170,6 +187,17 @@ func TestingHooksRuntimeError(sources map[string][]byte) error {
 // Released runtimes before line coverage lack the variable.
 func ParallelWaitHookRuntimeError(sources map[string][]byte) error {
 	return declarationsError(sources, miniParallelWaitHook.runtimeAPI(), "the runtime's gotesting package lacks %s")
+}
+
+// TestBodyHookRuntimeError reports why the selected runtime's gotesting
+// package cannot receive the calls of the TestBody edits, or nil. Released
+// runtimes lack the variables.
+func TestBodyHookRuntimeError(sources map[string][]byte) error {
+	var want []string
+	for _, h := range miniTestBodyHooks {
+		want = append(want, h.runtimeAPI()...)
+	}
+	return declarationsError(sources, want, "the runtime's gotesting package lacks %s")
 }
 
 // TestifyHookRuntimeError reports why the selected runtime's gotesting package

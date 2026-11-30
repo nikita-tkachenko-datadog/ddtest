@@ -2359,8 +2359,10 @@ of them without changing any event:
   makes Mini's function the last frame that testing looks at: in Go 1.27, 48
   nested helper calls. All the frames before it are helpers, so testing used to
   go past the marked function and report the line that logged; now it reports
-  `testing.go:882`, as Mini already did for any shallower stack. `go test`
-  reports the test function's line there, so neither matched it.
+  `testing.go:752`, as Mini already did for any shallower stack. `go test`
+  reports the test function's line there, so neither matched it. This holds
+  only where no runner calls the test's body itself; see "Test bodies called
+  by their runner".
   Checks: `TestDirectTestFunc`, and `TestMiniHelperMarksKeepLocations`, which
   pins the locations of a test that calls `t.Helper()` itself, directly and
   with a retry wrapper.
@@ -3245,3 +3247,81 @@ Both provider fixture sets retain existing cases and add merge evidence, invalid
 merge revisions, and mixed-case SHA cases. `TestCIMergeCommitEvidence` rejects
 missing or invalid AppVeyor evidence and equal revisions.
 `TestAzurePullRequestHeadSHA` covers a mixed-case head and a missing source revision.
+
+## Test bodies called by their runner
+
+Go's testing puts one frame, `testing.tRunner`, between a test function and
+`runtime.goexit`. The SDK puts its closures between the two:
+`executeInternalTest`'s function for a top-level test,
+`instrumentTestingTFuncWithSourceOptions`'s two closures for a subtest, and a
+wrapper for each additional feature. A test that counts its frames, or skips a
+fixed number of them, then sees another stack than under `go test`. zap's
+`TestLoggerAddCaller`, `TestLoggerAddCallerFunction` and `TestSugarAddCaller`
+fail that way.
+
+Mini removes those frames where it can. Each instrumented function registers a
+split (`testBodySplit`, in `gotesting/test_body.go`): a function that runs the
+instrumentation up to the call of the user's body and returns the body and a
+`finish` function, which does what the instrumentation did after the body. Two
+runners call the parts from their own frame:
+
+- testing's `tRunner`, whose `fn(t)` `ddto instrument` replaces with a call of
+  `instrumentTestingTBody`. `T.Run` registers each subtest's split, once,
+  through `instrumentTestingTRunBody`, and `instrumentTestingTRunEnd` releases
+  it when tRunner never took it, as for a subtest that `-run` filters out.
+- the retry runner's attempt owner, `runFreshRetryAttemptOwner` in
+  `gotesting/retry_attempt_runner.go`.
+
+The closure that `wrapWithAdditionalFeatureMetadata` returns has a split too
+(`withMetadataWrapperBody`), so EFD without a possible retry and attempt-to-fix
+with zero retries keep the plain depth. A function that no runner splits, as in
+a binary whose tRunner `ddto instrument` did not edit, calls its own parts, and
+its stack is the SDK's.
+
+A body's panic goes to `finish`, which returns the value to panic with; the
+runner panics with it from its own deferred call. Error stacks that `finish`
+captures start at the panic or `Goexit`, as the SDK's `GetStacktrace(1)` in its
+deferred call does. `finish` can run below a runner's deferred call and a
+wrapper's `finish`, so `deferredCallStackSkip` counts the frames to skip instead
+of a fixed number.
+
+The split moves lines of `testing.go`, `instrumentation_orchestrion.go`,
+`instrumentation.go` and `retry_attempt_runner.go` that appear in error stacks.
+Parity maps each moved call site to the pinned SDK's line
+(`adaptedMiniCallSites` in `integration/mini_test.go`). It drops the SDK's
+frames at split call sites that a runner calls, directly or through other such
+frames (`sdkSplitFrames`). Mini's frames are never dropped, so a test that Mini
+fails to split fails parity.
+
+What stays different from `go test`:
+
+- Under the retry runner (automatic retries, EFD retries of new or modified
+  tests, attempt-to-fix and quarantined tests with retries), the frame below
+  the test function is `runFreshRetryAttemptOwner`, not `testing.tRunner`. The
+  depth is the same, so only a test that checks the name of its caller sees it;
+  a test that calls `t.Helper()` itself reports the owner's line.
+- When the fresh retry runtime is refused, `runTestWithRetry` calls the test
+  through `runRetryAttemptCapabilityFallback` on tRunner's goroutine, 4 to 5
+  frames deeper than plain. That is always the case for a subtest that Test
+  Management lists by exact name (`selected_subtest_fresh_layout_unavailable`),
+  and for a test whose retry wrapper meets an unsupported testing layout,
+  synctest or an active fuzz run.
+- In a process retry child (process mode is opt-in), a subtest runs below
+  `instrumentProcessRetryChildSubtest`'s closure: one frame deeper, more for a
+  quarantined test in a race child.
+- Fuzz seeds are not split: `instrumentTestingFuzzFunc` calls the instrumented
+  function, which calls the body.
+
+Cost, estimated from the code and not measured: a subtest that tRunner splits
+takes about 8 to 9 more allocations and 2 to 3 `sync.Map` operations for its
+registry entry and hand-off; one that no runner splits, 3 more allocations for
+the split's closures.
+
+Checks: `TestTestBodyRegistry`, `TestDeferredCallStackSkipStartsAtThePanic` and
+`TestFreshRetryAttemptOwnerRunsSplitBodies` in `gotesting`;
+`TestTransformTestBodyKeepsTRunnerLines` and
+`TestTransformTestBodyOnlyForTheKnownTRunner` in `instrument`;
+`TestMiniRuntimePassesEveryRuntimeCheck` in `runner`;
+`TestCanonicalMiniStackDropsSDKSplitFrames`,
+`TestTestifyDiagnosticsDropSDKSplitFrames` and `TestMiniHelperMarksKeepLocations`
+in `integration`.

@@ -12,11 +12,12 @@ const (
 
 // hooksForRuntime returns testing's hooks. parallelStop reports that testing
 // declares the counter Mini's in-process retries must balance, timeout that
-// its -timeout alarm calls Mini's, and parallelWait that T.Parallel calls
-// Mini's line coverage hook.
-func hooksForRuntime(runtime Runtime, parallelStop, timeout, parallelWait bool) string {
+// its -timeout alarm calls Mini's, parallelWait that T.Parallel calls Mini's
+// line coverage hook, and testBody that tRunner and T.Run call Mini's test
+// body hooks.
+func hooksForRuntime(runtime Runtime, parallelStop, timeout, parallelWait, testBody bool) string {
 	if runtime == Mini {
-		return instrument.MiniHooks(parallelStop, timeout, parallelWait)
+		return instrument.MiniHooks(parallelStop, timeout, parallelWait, testBody)
 	}
 	return instrument.Hooks + instrument.FuzzHook
 }

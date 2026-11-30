@@ -19,10 +19,23 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"testing"
 )
 
 func TestMain(m *testing.M) { os.Exit(m.Run()) }
+
+// printCaller prints the function and line that called the test function.
+func printCaller(name string) {
+	pc, file, line, _ := runtime.Caller(2)
+	fmt.Println(name, "called by", runtime.FuncForPC(pc).Name(), filepath.Base(file), line)
+}
+
+func TestCaller(t *testing.T) {
+	printCaller(t.Name())
+	t.Run("sub", func(t *testing.T) { printCaller(t.Name()) })
+}
 
 func TestPass(t *testing.T) {}
 
@@ -125,18 +138,18 @@ func TestInstrumentedTestingWithoutMiniRunsNatively(t *testing.T) {
 		}
 		replace[logical] = backing
 	}
-	rewritten, err := TransformWithOptions(sources("testing"), TestingOptions{Timeout: true, ParallelWait: true})
+	rewritten, err := TransformWithOptions(sources("testing"), TestingOptions{Timeout: true, ParallelWait: true, TestBody: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rewritten.Timeout || !rewritten.ParallelWait {
-		t.Fatalf("testing edited without the timeout or the parallel wait: %t %t", rewritten.Timeout, rewritten.ParallelWait)
+	if !rewritten.Timeout || !rewritten.ParallelWait || !rewritten.TestBody {
+		t.Fatalf("testing edited without the timeout, the parallel wait or the test body hooks: %t %t %t", rewritten.Timeout, rewritten.ParallelWait, rewritten.TestBody)
 	}
 	for logical, data := range rewritten.Files {
 		add(logical, data)
 	}
 	testingDir := listed["testing"].Dir
-	add(filepath.Join(testingDir, "zz_dd_ci_visibility_hooks.go"), []byte(MiniHooks(rewritten.ParallelStop, rewritten.Timeout, rewritten.ParallelWait)))
+	add(filepath.Join(testingDir, "zz_dd_ci_visibility_hooks.go"), []byte(MiniHooks(rewritten.ParallelStop, rewritten.Timeout, rewritten.ParallelWait, rewritten.TestBody)))
 	if err := ExitHookToolchainError(sources("internal/runtime/exithook")); err != nil {
 		t.Fatal(err)
 	}

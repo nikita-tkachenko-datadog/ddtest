@@ -125,7 +125,7 @@ func instrumentTestingBuiltWithOrchestrion() {
 //
 //go:linkname instrumentTestingTFunc
 func instrumentTestingTFunc(f func(*testing.T)) func(*testing.T) {
-	return instrumentTestingTFuncWithSourceOptions(f, nil, true, false)
+	return instrumentTestingTFuncWithSourceOptions(f, nil, true, false, nil)
 }
 
 // instrumentTestingFuzzFunc preserves the callback's exact concrete type,
@@ -165,7 +165,7 @@ func instrumentTestingFuzzFunc(ff any) any {
 			args[0] = reflect.ValueOf(currentT)
 			fn.Call(args)
 		}
-		instrumentTestingTFuncWithSourceOptions(seedBody, sourceFunc, false, true)(t)
+		instrumentTestingTFuncWithSourceOptions(seedBody, sourceFunc, false, true, nil)(t)
 		return nil
 	}).Interface()
 }
@@ -175,6 +175,7 @@ func instrumentTestingTFuncWithSourceOptions(
 	sourceFunc *runtime.Func,
 	additionalFeatures bool,
 	drainNativeLifecycle bool,
+	handOff *testBodyHandOff,
 ) func(*testing.T) {
 	release, ok := acquireOrchestrionTestingHook()
 	if !ok {
@@ -266,7 +267,30 @@ func instrumentTestingTFuncWithSourceOptions(
 		}
 		noAutoRetry, _ := integrations.TestFuncExclusions(subtestInfo.declaration())
 
+		var prepareSubtest testBodySplit
 		runSubtest := func(currentT *testing.T) {
+			body, finish := prepareSubtest(currentT)
+			bodyEnded := false
+			defer func() {
+				if !bodyEnded {
+					bodyEnded = true
+					if p := finish(recover(), false); p != nil {
+						panic(p)
+					}
+				}
+			}()
+			if body != nil {
+				body(currentT)
+			}
+			bodyEnded = true
+			if p := finish(nil, true); p != nil {
+				panic(p)
+			}
+		}
+		// prepareSubtest runs the subtest's instrumentation up to the call of
+		// its body: see testBodySplit. runSubtest calls the parts itself when
+		// no runner splits it.
+		prepareSubtest = func(currentT *testing.T) (body func(*testing.T), finish func(any, bool) any) {
 			localIdentity := subtestIdentity
 			if currentT.Name() != subtestIdentity.FullName {
 				// Nested subtests have their own full identity path.
@@ -292,11 +316,30 @@ func instrumentTestingTFuncWithSourceOptions(
 			}
 
 			execMeta := getTestMetadata(currentT)
-			if execMeta == nil {
+			createdMetadata := execMeta == nil
+			if createdMetadata {
 				// Create fresh metadata when additional-feature wrappers were not executed above us.
 				execMeta = createTestMetadata(currentT, nil)
-				defer deleteTestMetadata(currentT)
 			}
+			// Until the body is handed off, a panic or Goexit here disposes of the
+			// metadata, and once finish exists, finishes the subtest as the body's would.
+			handedOff := false
+			defer func() {
+				if handedOff {
+					return
+				}
+				if finish == nil {
+					if createdMetadata {
+						deleteTestMetadata(currentT)
+					}
+					return
+				}
+				p := finish(recover(), false)
+				body, finish = nil, finishedTest
+				if p != nil {
+					panic(p)
+				}
+			}()
 			execMeta.identity = localIdentity
 			if drainNativeLifecycle && parentExecMeta != nil {
 				execMeta.fuzzEvents = parentExecMeta.fuzzEvents
@@ -319,16 +362,23 @@ func instrumentTestingTFuncWithSourceOptions(
 					// Disabled fast-path subtests close their test event before normal finalization is registered.
 					checkModuleAndSuite(module, suite)
 				}
-				return
+				handedOff = true
+				return nil, func(any, bool) any {
+					if createdMetadata {
+						deleteTestMetadata(currentT)
+					}
+					return nil
+				}
 			}
 
-			bodyReturned := false
-			defer func() {
-				r := recover()
+			finish = func(r any, bodyReturned bool) any {
+				if createdMetadata {
+					defer deleteTestMetadata(currentT)
+				}
 				bodyDuration := time.Since(startTime)
 				terminalStack := ""
 				if r != nil && execMeta.fuzzEvents != nil {
-					terminalStack = utils.GetStacktrace(1)
+					terminalStack = utils.GetStacktrace(deferredCallStackSkip(2))
 					recordFuzzPanic(execMeta, r, terminalStack)
 				}
 
@@ -336,7 +386,7 @@ func instrumentTestingTFuncWithSourceOptions(
 					bodyTerminal := r
 					bodyStack := terminalStack
 					if bodyTerminal != nil && bodyStack == "" {
-						bodyStack = utils.GetStacktrace(1)
+						bodyStack = utils.GetStacktrace(deferredCallStackSkip(2))
 					}
 					execMeta.retryAttemptFinalizer = func(result retryAttemptResult) {
 						terminal := bodyTerminal
@@ -363,10 +413,7 @@ func instrumentTestingTFuncWithSourceOptions(
 						}
 						finalizeInstrumentedTestExecution(currentT, execMeta, test, suite, module, result.duration, result.output, terminal, terminalStack, false)
 					}
-					if r != nil {
-						panic(r)
-					}
-					return
+					return r
 				}
 
 				unexpectedTermination := r == nil && processRetryUnexpectedTestTermination(currentT, bodyReturned)
@@ -387,7 +434,7 @@ func instrumentTestingTFuncWithSourceOptions(
 					}
 				}
 				if r != nil && terminalStack == "" {
-					terminalStack = utils.GetStacktrace(1)
+					terminalStack = utils.GetStacktrace(deferredCallStackSkip(2))
 				}
 				if execMeta.fuzzEvents != nil {
 					collectAndWriteLogs(currentT, test, nil)
@@ -418,13 +465,14 @@ func instrumentTestingTFuncWithSourceOptions(
 					if !requestCoverageShutdown(currentT) {
 						integrations.ExitCiVisibility()
 					}
-					panic(nativeTerminal)
+					return nativeTerminal
 				}
 				if !execMeta.hasAdditionalFeatureWrapper && execMeta.fuzzEvents == nil {
 					// Additional-feature wrappers own module and suite closure after all retry attempts finish.
 					checkModuleAndSuite(module, suite)
 				}
-			}()
+				return nil
+			}
 
 			if noAutoRetry && !execMeta.suppressUserTestBody {
 				markNoAutoRetryAncestors(currentT) // only a test that runs can be run again
@@ -432,17 +480,29 @@ func instrumentTestingTFuncWithSourceOptions(
 			if !execMeta.suppressUserTestBody {
 				openLineCoverageWindow(currentT, suite, test, execMeta)
 				bindNativeTestContext(currentT, test)
-				f(currentT)
+				body = f
 			}
-			bodyReturned = true
+			handedOff = true
+			return body, finish
 		}
 
+		// A split asks for the body instead of running it: see testBodyHandOff.
+		splitBody := handOff.take()
+		if splitBody {
+			registerTestBody(runSubtest, prepareSubtest, true)
+			defer releaseTestBody(runSubtest)
+		}
 		wrappedFunc := applyAdditionalFeaturesToTestFunc(runSubtest, subtestInfo, parentExecMeta, additionalFeatureWrapperOptions{testManagementOnly: !additionalFeatures})
+		if splitBody {
+			defer releaseTestBody(wrappedFunc)
+			handOff.body, handOff.finish = splitTestFunc(t, wrappedFunc)
+			return
+		}
 		wrappedFunc(t)
 	}
 
 	setInstrumentationMetadata(runtime.FuncForPC(reflect.Indirect(reflect.ValueOf(instrumentedFn)).Pointer()), &instrumentationMetadata{IsInternal: true})
-	return instrumentedFn
+	return handOff.attach(instrumentedFn)
 }
 
 // instrumentSetErrorInfo helper function to set an error in the `*testing.T, *testing.B, *testing.common` CI Visibility span

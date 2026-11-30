@@ -355,7 +355,9 @@ func setTestWorkspace(t *testing.T) string {
 	t.Helper()
 	civisibilityutils.ResetCITags()
 	workspace := t.TempDir()
-	civisibilityutils.AddCITagsMap(map[string]string{constants.CIWorkspacePath: workspace})
+	// The checkout root takes precedence over the workspace, and local Git
+	// would otherwise set it to the repository that holds this package.
+	civisibilityutils.AddCITagsMap(map[string]string{constants.CIWorkspacePath: workspace, constants.GitCheckoutRoot: workspace})
 	t.Cleanup(civisibilityutils.ResetCITags)
 	return workspace
 }
