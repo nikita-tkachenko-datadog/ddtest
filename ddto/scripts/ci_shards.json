@@ -7,6 +7,7 @@
       "TestCLIDebugFailuresAndNativeBypass",
       "TestCLIDebugJSONAndResultCache",
       "TestCanonicalMiniCallSitesRetainOtherLocations",
+      "TestCanonicalMiniStackDropsSDKSplitFrames",
       "TestCanonicalMiniStackMapsOnlyAdaptedCallSite",
       "TestCanonicalMiniStackRetainsApplicationFrames",
       "TestCompilerTraceLines",
@@ -104,6 +105,7 @@
       "TestSDKProvisionProgressUsesStderr",
       "TestTestifyAPIGuardWithWarmVendoredSources",
       "TestTestifyContractInvalidatesOnlyTestingDependents",
+      "TestTestifyDiagnosticsDropSDKSplitFrames",
       "TestTestifyMovedCallSitesInFormattedDiagnostics",
       "TestTestifyV130IsInstrumentedByItsCode",
       "TestWorkspaceCommandPreservesLogicalWorkingDirectory"
