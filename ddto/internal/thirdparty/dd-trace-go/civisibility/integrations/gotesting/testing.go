@@ -353,6 +353,10 @@ func instrumentTestingMWithOptions(m *testing.M, wrapperOpts additionalFeatureWr
 		}
 	}
 
+	// Per-test line coverage runs whenever ddtest built the binary with it, and
+	// replaces the per-test coverage of Go's coverage counters.
+	lineCoverageStarted := coverage.StartLineCoverage(session.SessionID())
+
 	coverageInitialized := false
 	settings := integrations.GetSettings()
 	var knownTests *net.KnownTestsResponseData
@@ -364,7 +368,7 @@ func instrumentTestingMWithOptions(m *testing.M, wrapperOpts additionalFeatureWr
 	}
 	wrapperOpts.efdFaultySessionGuard = newEarlyFlakeDetectionFaultySession(settings, knownTests)
 	if settings != nil {
-		if settings.CodeCoverage {
+		if settings.CodeCoverage && !lineCoverageStarted {
 			// Initialize the runtime coverage if enabled.
 			coverage.InitializeCoverage(m, true)
 			coverageInitialized = true
@@ -674,7 +678,7 @@ func (ddm *M) instrumentInternalTests(internalTests *[]testing.InternalTest, wra
 
 	// Check if the test is going to be skipped by ITR
 	if settings != nil && settings.ItrEnabled {
-		coverageEnabled := coverage.CanCollectPerTestCoverage() || coverage.FileCoverageActive()
+		coverageEnabled := coverage.CanCollectPerTestCoverage() || coverage.FileCoverageActive() || coverage.IsLineCoverageActive()
 		session.SetTag(constants.CodeCoverageEnabled, strconv.FormatBool(coverageEnabled))
 		testsSkippingEnabled := strconv.FormatBool(itrState.testsSkippingEnabled())
 		session.SetTag(constants.ITRTestsSkippingEnabled, testsSkippingEnabled)
@@ -881,6 +885,7 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 		// A masking capability fallback still runs the instrumentation shell so
 		// the event is emitted, but it must not admit the irreversible user body.
 		if !execMeta.suppressUserTestBody {
+			openLineCoverageWindow(t, suite, test, execMeta)
 			bindNativeTestContext(t, test)
 			testInfo.originalFunc(t)
 		}

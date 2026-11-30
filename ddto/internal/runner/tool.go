@@ -47,6 +47,9 @@ func (p Plan) toolMode() string {
 	if p.coverOverlay {
 		modes = append(modes, "cover")
 	}
+	if p.lineCoverage {
+		modes = append(modes, "linecov")
+	}
 	if p.linkSignal {
 		modes = append(modes, "link")
 	}
@@ -108,6 +111,11 @@ func RunTool(ctx context.Context, overlay string, args []string, stdin io.Reader
 	if err := json.Unmarshal(data, &plan); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
+	}
+	if plan.LineCoverage != nil {
+		if code, handled := runLineCoverageTool(ctx, plan, args, stdin, stdout, stderr); handled {
+			return code
+		}
 	}
 	entry := plan.Testify
 	pkg, _, _ := strings.Cut(os.Getenv("TOOLEXEC_IMPORTPATH"), " [")

@@ -125,15 +125,18 @@ func TestInstrumentedTestingWithoutMiniRunsNatively(t *testing.T) {
 		}
 		replace[logical] = backing
 	}
-	rewritten, err := TransformWithTimeout(sources("testing"))
+	rewritten, err := TransformWithOptions(sources("testing"), TestingOptions{Timeout: true, ParallelWait: true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !rewritten.Timeout || !rewritten.ParallelWait {
+		t.Fatalf("testing edited without the timeout or the parallel wait: %t %t", rewritten.Timeout, rewritten.ParallelWait)
 	}
 	for logical, data := range rewritten.Files {
 		add(logical, data)
 	}
 	testingDir := listed["testing"].Dir
-	add(filepath.Join(testingDir, "zz_dd_ci_visibility_hooks.go"), []byte(MiniHooks(rewritten.ParallelStop, rewritten.Timeout)))
+	add(filepath.Join(testingDir, "zz_dd_ci_visibility_hooks.go"), []byte(MiniHooks(rewritten.ParallelStop, rewritten.Timeout, rewritten.ParallelWait)))
 	if err := ExitHookToolchainError(sources("internal/runtime/exithook")); err != nil {
 		t.Fatal(err)
 	}

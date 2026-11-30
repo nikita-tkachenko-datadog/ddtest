@@ -33,6 +33,11 @@ import (
 )
 
 // The CLI writes lines to the worker's input:
+//   - Settings, a space and the test processes' Go version, before go test
+//     builds, to request the settings of the test processes in the state's
+//     test description; the worker writes what they enable to
+//     utils.CLISettingsFile, once, and the CLI decides from it whether the
+//     build has line coverage probes;
 //   - Proceed, a space and the test processes' Go version, once test
 //     processes will receive the state; end of input without it stops the
 //     worker;
@@ -43,9 +48,10 @@ import (
 //
 // End of input before Exited also stops the worker: no one waits for it.
 const (
-	Proceed = "proceed"
-	Exited  = "exited"
-	Stop    = "stop"
+	Settings = "settings"
+	Proceed  = "proceed"
+	Exited   = "exited"
+	Stop     = "stop"
 )
 
 // client is the part of the CI Visibility client that the worker uses.
@@ -124,7 +130,7 @@ func Run(dir, runtimeID string, uploadWait time.Duration, input io.Reader, resul
 	if err := utils.WriteCLIGitStateFile(dir, utils.CLIGitRecordFile, record); err != nil {
 		return err
 	}
-	goVersion, ok := cli.goAhead(ctx)
+	goVersion, ok := cli.goAhead(ctx, func(goVersion string) { answerSettings(dir, c, goVersion) })
 	if !ok {
 		return nil
 	}
@@ -229,6 +235,9 @@ var collectRecord = func(context.Context) utils.CLIGitRecord {
 
 // cliInput follows the CLI's lines.
 type cliInput struct {
+	// settings receives the test processes' Go version once the CLI writes
+	// Settings.
+	settings chan string
 	// proceed receives the test processes' Go version once the CLI writes
 	// Proceed; it is closed if the input ends without it.
 	proceed chan string
@@ -240,13 +249,16 @@ type cliInput struct {
 
 // listen reads the CLI's lines from the start; stop cancels the worker's work.
 func listen(reader *bufio.Reader, stop context.CancelFunc) *cliInput {
-	in := &cliInput{proceed: make(chan string, 1), exited: make(chan struct{})}
+	in := &cliInput{settings: make(chan string, 1), proceed: make(chan string, 1), exited: make(chan struct{})}
 	go func() {
-		proceeded, exited := false, false
+		asked, proceeded, exited := false, false, false
 		for {
 			line, err := reader.ReadString('\n')
 			verb, value, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
 			switch {
+			case verb == Settings && strings.HasSuffix(line, "\n") && !asked && !proceeded:
+				asked = true
+				in.settings <- value
 			case verb == Proceed && strings.HasSuffix(line, "\n") && !proceeded:
 				proceeded = true
 				in.proceed <- value
@@ -280,14 +292,20 @@ func listen(reader *bufio.Reader, stop context.CancelFunc) *cliInput {
 
 // goAhead waits for the CLI to hand the state over and returns the test
 // processes' Go version. A quick go test can exit before the worker waits:
-// the proceed line, read before exited, still counts.
-func (in *cliInput) goAhead(ctx context.Context) (string, bool) {
-	select {
-	case version, ok := <-in.proceed:
-		return version, ok
-	case <-ctx.Done():
-		return "", false
-	case <-in.exited:
+// the proceed line, read before exited, still counts. Meanwhile it answers
+// the CLI's request for the settings with settings.
+func (in *cliInput) goAhead(ctx context.Context, settings func(goVersion string)) (string, bool) {
+	for waiting := true; waiting; {
+		select {
+		case version := <-in.settings:
+			settings(version)
+		case version, ok := <-in.proceed:
+			return version, ok
+		case <-ctx.Done():
+			return "", false
+		case <-in.exited:
+			waiting = false
+		}
 	}
 	select {
 	case version, ok := <-in.proceed:
@@ -453,6 +471,54 @@ func requestFeatures(client int, c featureClient) {
 	}
 	wg.Wait()
 	log.Debug("civisibility: CLI requests ahead finished [client:%d known_tests:%t skippable:%t test_management:%t duration:%s]", client, settings.KnownTestsEnabled, settings.TestsSkipping, testManagement, time.Since(started).Round(time.Microsecond))
+}
+
+// answerSettings requests the settings of the test processes in dir's test
+// description, as requestFeatures does, and writes what they enable to
+// utils.CLISettingsFile. The read cache gives the test processes the same
+// responses.
+func answerSettings(dir string, c client, goVersion string) {
+	started := time.Now()
+	var answer utils.CLISettings
+	var tests utils.CLITests
+	if err := utils.ReadCLIGitStateFile(dir, utils.CLITestsFile, &tests); err != nil {
+		answer.Error = "no test description: " + err.Error()
+	} else if clients := testProcessClients(asTestProcesses(c, goVersion, &tests), goVersion, &tests); len(clients) == 0 {
+		answer.Error = "no CI Visibility client"
+	} else {
+		answer.Requests = len(clients)
+		results := make([]settingsResult, len(clients))
+		var wg sync.WaitGroup
+		for i, fc := range clients {
+			wg.Go(func() {
+				response, err := fc.GetSettings()
+				results[i] = settingsResult{response, err}
+			})
+		}
+		wg.Wait()
+		for _, r := range results {
+			switch {
+			case r.err != nil:
+				if answer.Error == "" {
+					answer.Error = redactError(r.err)
+				}
+			case r.response == nil:
+				if answer.Error == "" {
+					answer.Error = "empty settings"
+				}
+			default:
+				answer.Answers++
+				answer.CodeCoverage = answer.CodeCoverage || r.response.CodeCoverage
+			}
+		}
+		if answer.Answers > 0 {
+			answer.Error = ""
+		}
+	}
+	if err := writeState(dir, utils.CLISettingsFile, answer); err != nil {
+		log.Debug("civisibility: CLI settings answer not written: %s", err.Error())
+	}
+	log.Debug("civisibility: CLI settings answered [go_version:%s requests:%d answers:%d code_coverage:%t error:%s duration:%s]", goVersion, answer.Requests, answer.Answers, answer.CodeCoverage, answer.Error, time.Since(started).Round(time.Microsecond))
 }
 
 // urlUserinfo matches the user and password of a URL, which an error such as

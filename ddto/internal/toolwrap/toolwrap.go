@@ -41,6 +41,10 @@ const (
 	// KeyFlag makes the wrapper executable print its key, which ddto checks
 	// before it uses the executable.
 	KeyFlag = "-ddtest-toolexec-key"
+	// LineCoverageMarker starts the names of the files that ddto adds to the
+	// packages that line coverage instruments, and of what go makes of them,
+	// such as cover's copies: a compile that has one runs ddto.
+	LineCoverageMarker = "zz_ddtest_linecov"
 )
 
 // Main runs the wrapper executable, given its arguments after its name: ddto's
@@ -90,9 +94,9 @@ func ValidMode(mode string) bool {
 		return true
 	}
 	mode = strings.TrimPrefix(mode, "orchestrion-")
-	// The library transforms and cover, each at most once, in Plan.toolMode's
-	// order.
-	order := []string{"testify", "goleak", "singleflight", "cover"}
+	// The library transforms, cover and line coverage, each at most once, in
+	// Plan.toolMode's order.
+	order := []string{"testify", "goleak", "singleflight", "cover", "linecov"}
 	for _, part := range strings.Split(mode, "-") {
 		i := slices.Index(order, part)
 		if i < 0 {
@@ -124,6 +128,12 @@ func NeedsPlan(mode string, args []string, importPath string) bool {
 		pkg, _, _ := strings.Cut(importPath, " [")
 		return pkg == "testing" || pkg == "os/signal"
 	}
+	if strings.Contains(mode, "linecov") && !(len(args) == 2 && args[1] == "-V=full") {
+		// Every link reads the line tables of the instrumented archives.
+		if tool == "link" || tool == "compile" && IsLineCoverageCompile(args) {
+			return true
+		}
+	}
 	if tool == "compile" && (mode == "mini-sdk" || strings.HasPrefix(mode, "mini-sdk-")) && !(len(args) == 2 && args[1] == "-V=full") {
 		if pkg, _ := SDKCompilePackage(importPath); pkg != "" && (pkg != SDKTracerPackage || !strings.Contains(mode, "nomirror")) {
 			return true
@@ -138,6 +148,18 @@ func NeedsPlan(mode string, args []string, importPath string) bool {
 	pkg, _, _ := strings.Cut(importPath, " [")
 	return pkg == TestifySuiteImport && strings.Contains(mode, "testify") || (pkg == GoleakImport || pkg == GoleakImport+"_test" || pkg == GoleakImport+".test") && strings.Contains(mode, "goleak") ||
 		(pkg == SingleflightImport || pkg == SingleflightImport+"_test" || pkg == SingleflightImport+".test") && strings.Contains(mode, "singleflight")
+}
+
+// IsLineCoverageCompile reports whether a compile command line, tool first,
+// compiles a file of LineCoverageMarker's, or may: a response file holds
+// arguments that only ddto reads.
+func IsLineCoverageCompile(args []string) bool {
+	for _, arg := range args[1:] {
+		if strings.HasPrefix(arg, "@") || strings.HasSuffix(arg, ".go") && strings.HasPrefix(filepath.Base(arg), LineCoverageMarker) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsSDKCIPackage reports whether pkg is an SDK package that ddto guards.

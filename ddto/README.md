@@ -188,6 +188,11 @@ More options follow the same rule:
   same; the flag decides when both are set.
   See [Experimental file coverage](docs/mini-runtime.md#experimental-file-coverage).
 
+When the backend's settings enable code coverage, `ddtest instrument` builds
+the repository's packages with line coverage probes, and each test reports the
+lines that ran for it, with `t.Parallel()` and without `-cover`. See
+[Per-test line coverage](docs/mini-runtime.md#per-test-line-coverage).
+
 `ddtest instrument` reports one test session per command: every package's
 tests report in it, and it lasts the command and has `go test`'s exit status.
 A test binary run without `ddtest instrument` reports its own session, and so

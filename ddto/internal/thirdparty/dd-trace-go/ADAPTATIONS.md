@@ -443,6 +443,55 @@ Checks:
   `TestMiniFileCoverageContextFlows` run parallel tests that must not see each
   other's files, and must get the files that ran for them.
 
+## Per-test line coverage
+
+Upstream takes per-test coverage only from Go's coverage counters. When the
+backend's settings enable code coverage, ddto builds the repository's
+packages with a probe per basic block and a line table, and edits the
+runtime so that each goroutine carries the coverage slot of the goroutine
+that starts it (see
+[Per-test line coverage](../../../docs/mini-runtime.md#per-test-line-coverage)).
+
+These files are local:
+- `civisibility/integrations/gotesting/coverage/line_coverage.go`, the
+  collector. It leases a slot to each test execution, reads the slot's rows
+  when the execution ends, and sends one record per execution, with a line
+  bitmap per file. Lines outside any execution, and the lines of package
+  initializers, go to the records of `Shared`;
+- `line_coverage_meta.go`, which reads the block tables and the line table
+  that ddto links into the test binary;
+- `line_coverage_record.go`, the records and their msgp encoding;
+- `line_coverage_runtime.go`, the accessors that ddto's edit adds to the
+  runtime, nil in a binary built without line coverage;
+- `civisibility/integrations/gotesting/line_coverage.go`, which opens a
+  test's window before its body and closes it in a cleanup, and gives the
+  slot up while `t.Parallel` waits;
+- `civisibility/utils/cli_settings_state.go`, the settings answer of the
+  CLI's Git worker.
+
+Changes to the port's other files:
+- `testing.go` starts the collector before Go's coverage initializes. Once it
+  runs, `InitializeCoverage` runs only for `-cover`'s own report, without
+  upload, and `IsLineCoverageActive` extends the session's
+  `test.code_coverage.enabled` tag. `executeInternalTest` opens the window
+  of a top-level test, and `instrumentation_orchestrion.go` that of a
+  subtest, both where Go's counters would collect: retries and executions
+  whose coverage is suppressed get none. Executable examples get none.
+- `testing_hooks.go` sets `testingHookParallelWait`, which ddto's edit of
+  `T.Parallel` calls.
+- `coverage_payload.go` and `coverage_writer.go` take any record that
+  encodes itself (`coverageRecord`), so line records share the writer and
+  its payloads with Go's counters.
+- `cligit.go` answers a `settings` line before `proceed`: the worker
+  requests the settings of the test processes and writes `settings.json`,
+  which the CLI reads before it builds.
+
+Checks: the collector's unit tests in `line_coverage_test.go`, among them
+`TestLineCoverageWindowRecord`, `TestLineCoverageSubtestWindows`,
+`TestLineCoverageLanes`, `TestLineCoveragePauseResume` and
+`TestLineCoverageLineTable`; `TestRunAnswersSettingsBeforeProceeding` for the
+worker, and `TestGitWorkerCodeCoverage` for the CLI.
+
 ## Coverage module identity
 
 Upstream `InitializeCoverage` in

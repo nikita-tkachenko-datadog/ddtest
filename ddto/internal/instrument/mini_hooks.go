@@ -111,6 +111,12 @@ var miniTestingHooks = []miniHook{
 	testingHook("__dd_civisibility_instrumentTestingFuzzFunc", "testingHookFuzzFunc", []string{"any"}, []string{"any"}, "func(any) any", "a0"),
 }
 
+// miniParallelWaitHook is the call that line coverage adds to T.Parallel. A
+// test that waits there gives up its coverage slot, so that the tests that
+// wait do not use up the slots, and the returned function takes a slot again
+// once the wait ends.
+var miniParallelWaitHook = testingHook("__dd_civisibility_instrumentTestingParallelWait", "testingHookParallelWait", []string{"*T"}, []string{"func()"}, "func(*testing.T) func()", "func() {}")
+
 // miniTimeoutHook is TimeoutHook's call: the alarm's panic keeps its message.
 var miniTimeoutHook = testingHook("__dd_civisibility_instrumentTestTimeout", "testingHookTestTimeout", []string{"string"}, []string{"string"}, "func(string) string", "a0")
 
@@ -126,9 +132,10 @@ var miniTestifyHook = miniHook{Call: TestifyRegisterName, Local: "__dd_ci_testif
 var miniGoleakHook = miniHook{Local: GoleakHookName, Package: miniCIDeliveryPackage, Variable: "leakCheckHook", MiniType: "func() func()"}
 
 // MiniHooks returns testing's hooks for Mini. parallelStop reports that
-// testing declares the counter Mini's in-process retries must balance, and
-// timeout that its -timeout alarm calls Mini.
-func MiniHooks(parallelStop, timeout bool) string {
+// testing declares the counter Mini's in-process retries must balance,
+// timeout that its -timeout alarm calls Mini, and parallelWait that T.Parallel
+// calls the line coverage hook.
+func MiniHooks(parallelStop, timeout, parallelWait bool) string {
 	var b strings.Builder
 	b.WriteString("package testing\nimport (\n\t\"sync/atomic\"\n\t_ \"unsafe\"\n)\n")
 	b.WriteString(MiniOrchestrionMark)
@@ -140,6 +147,9 @@ func MiniHooks(parallelStop, timeout bool) string {
 	}
 	if timeout {
 		b.WriteString(miniTimeoutHook.source())
+	}
+	if parallelWait {
+		b.WriteString(miniParallelWaitHook.source())
 	}
 	return b.String()
 }
@@ -153,6 +163,13 @@ func TestingHooksRuntimeError(sources map[string][]byte) error {
 		want = append(want, h.runtimeAPI()...)
 	}
 	return declarationsError(sources, want, "the runtime's gotesting package lacks %s")
+}
+
+// ParallelWaitHookRuntimeError reports why the selected runtime's gotesting
+// package cannot receive the line coverage call of T.Parallel, or nil.
+// Released runtimes before line coverage lack the variable.
+func ParallelWaitHookRuntimeError(sources map[string][]byte) error {
+	return declarationsError(sources, miniParallelWaitHook.runtimeAPI(), "the runtime's gotesting package lacks %s")
 }
 
 // TestifyHookRuntimeError reports why the selected runtime's gotesting package

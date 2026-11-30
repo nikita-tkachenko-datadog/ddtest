@@ -25,26 +25,45 @@ type TestingSources struct {
 	// Timeout reports that testing's -timeout alarm calls TimeoutHook's
 	// function before it panics.
 	Timeout bool
+	// ParallelWait reports that T.Parallel calls the line coverage hook
+	// before the test waits, and the function that it returns once the wait
+	// ends: see MiniHooks.
+	ParallelWait bool
 }
 
 // Transform validates every required hook before returning rewritten sources.
 // Logical filenames are retained in line directives for diagnostics and stacks.
 func Transform(files map[string][]byte) (TestingSources, error) {
-	return transform(files, false, false)
+	return transform(files, false, false, false)
 }
 
 // TransformWithFuzz adds the F.Fuzz hook supported by both selected runtimes.
 func TransformWithFuzz(files map[string][]byte) (TestingSources, error) {
-	return transform(files, true, false)
+	return transform(files, true, false, false)
 }
 
 // TransformWithTimeout also edits testing's -timeout alarm for TimeoutHook,
 // when the alarm has the expected shape: see TestingSources.Timeout.
 func TransformWithTimeout(files map[string][]byte) (TestingSources, error) {
-	return transform(files, true, true)
+	return transform(files, true, true, false)
 }
 
-func transform(files map[string][]byte, fuzz, timeout bool) (TestingSources, error) {
+// TestingOptions selects the optional edits of TransformWithOptions.
+type TestingOptions struct {
+	// Timeout edits testing's -timeout alarm, as TransformWithTimeout does.
+	Timeout bool
+	// ParallelWait edits T.Parallel for line coverage: see
+	// TestingSources.ParallelWait.
+	ParallelWait bool
+}
+
+// TransformWithOptions adds the F.Fuzz hook, as TransformWithFuzz does, and
+// the edits that opts selects.
+func TransformWithOptions(files map[string][]byte, opts TestingOptions) (TestingSources, error) {
+	return transform(files, true, opts.Timeout, opts.ParallelWait)
+}
+
+func transform(files map[string][]byte, fuzz, timeout, parallelWait bool) (TestingSources, error) {
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
@@ -160,6 +179,9 @@ defer func() {
 				prefix = "__dd_civisibility_instrumentSkipNow(" + recv + ")"
 			case "T.Parallel":
 				prefix = "if __dd_civisibility_instrumentTestingParallel(" + recv + ") { return }"
+				if parallelWait {
+					prefix += "\ndefer " + miniParallelWaitHook.Call + "(" + recv + ")()"
+				}
 			case "common.Error", "common.Fatal", "common.Skip", "common.Errorf", "common.Fatalf", "common.Skipf":
 				callName := "Sprintln"
 				if strings.HasSuffix(fn.Name.Name, "f") {
@@ -260,5 +282,5 @@ defer func() {
 			return TestingSources{}, fmt.Errorf("ambiguous testing hook %s: %d matches", key, counts[key])
 		}
 	}
-	return TestingSources{Files: output, ParallelStop: parallelStop, Timeout: alarmEdited}, nil
+	return TestingSources{Files: output, ParallelStop: parallelStop, Timeout: alarmEdited, ParallelWait: parallelWait}, nil
 }

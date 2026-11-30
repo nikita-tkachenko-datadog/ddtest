@@ -1027,3 +1027,68 @@ func (f failingFeatures) GetSkippableTests() (*net.SkippableTestsResponse, error
 func (f failingFeatures) GetTestManagementTests() (*net.TestManagementTestsResponseDataModules, error) {
 	return nil, f.err
 }
+
+// Before it proceeds, the CLI can ask for the settings of the test processes,
+// to decide how go test builds: the worker answers whether one of their
+// services enables code coverage. A failed request counts only when no other
+// request is answered.
+func TestRunAnswersSettingsBeforeProceeding(t *testing.T) {
+	gitRepository(t)
+	t.Cleanup(utils.ResetHandedCLIGitStateForTesting)
+	original, originalClients, originalView := newClient, testProcessClients, asTestProcesses
+	newClient = func(context.Context, string, string) (client, appTelemetry) { return &fakeClient{}, nil }
+	asTestProcesses = func(client, string, *utils.CLITests) client { return &fakeClient{} }
+	t.Cleanup(func() { newClient, testProcessClients, asTestProcesses = original, originalClients, originalView })
+	coverage := net.SettingsResponseData{CodeCoverage: true}
+	forbidden := failingFeatures{errors.New("unexpected status code 403")}
+	for _, tc := range []struct {
+		name     string
+		services []featureClient
+		want     utils.CLISettings
+	}{
+		{"one service enables code coverage", []featureClient{&featureFake{}, &featureFake{settings: coverage}}, utils.CLISettings{Requests: 2, Answers: 2, CodeCoverage: true}},
+		{"no service enables it", []featureClient{&featureFake{}}, utils.CLISettings{Requests: 1, Answers: 1}},
+		{"one request failed", []featureClient{forbidden, &featureFake{settings: coverage}}, utils.CLISettings{Requests: 2, Answers: 1, CodeCoverage: true}},
+		{"every request failed", []featureClient{forbidden}, utils.CLISettings{Requests: 1, Error: "unexpected status code 403"}},
+		{"no client", nil, utils.CLISettings{Error: "no CI Visibility client"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			utils.ResetHandedCLIGitStateForTesting()
+			var version string
+			var described *utils.CLITests
+			testProcessClients = func(_ client, goVersion string, tests *utils.CLITests) []featureClient {
+				version, described = goVersion, tests
+				return tc.services
+			}
+			dir := t.TempDir()
+			if err := utils.WriteCLIGitStateFile(dir, utils.CLITestsFile, utils.CLITests{GOARCH: "arm64", Packages: []utils.CLITestPackage{{Dir: "/pkg"}}}); err != nil {
+				t.Fatal(err)
+			}
+			input, cli := io.Pipe()
+			defer cli.Close()
+			done := make(chan error, 1)
+			go func() { done <- Run(dir, "", time.Minute, input, newResults(), nil) }()
+			if _, err := io.WriteString(cli, Settings+" go1.99.0\n"); err != nil {
+				t.Fatal(err)
+			}
+			var answer utils.CLISettings
+			for deadline := time.Now().Add(30 * time.Second); utils.ReadCLIGitStateFile(dir, utils.CLISettingsFile, &answer) != nil; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("no settings answer")
+				}
+			}
+			if _, err := io.WriteString(cli, Exited+"\n"); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if answer != tc.want {
+				t.Fatalf("answer %+v, want %+v", answer, tc.want)
+			}
+			if version != "go1.99.0" || described == nil || described.GOARCH != "arm64" || len(described.Packages) != 1 {
+				t.Fatalf("asked for %q and %+v", version, described)
+			}
+		})
+	}
+}

@@ -39,6 +39,9 @@ var testingHookSkipNow func(testing.TB) = instrumentSkipNow
 //go:linkname testingHookParallel
 var testingHookParallel func(*testing.T) bool = instrumentTestingParallel
 
+//go:linkname testingHookParallelWait
+var testingHookParallelWait func(*testing.T) func() = instrumentTestingParallelWait
+
 //go:linkname testingHookBFunc
 var testingHookBFunc func(*testing.B, string, func(*testing.B)) (string, func(*testing.B)) = instrumentTestingBFunc
 

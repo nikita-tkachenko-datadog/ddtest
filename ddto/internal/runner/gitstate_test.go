@@ -278,3 +278,81 @@ func TestZipDirectoryKeepsLinks(t *testing.T) {
 		t.Fatalf("the link holds %q, want its target %q", target, outside)
 	}
 }
+
+// Before go test builds, the CLI asks the worker for the settings of the test
+// processes, and builds line coverage probes only when one of them enables
+// code coverage. Without an answer it warns: they may have enabled it.
+func TestGitWorkerCodeCoverage(t *testing.T) {
+	var none *gitWorker
+	if enabled, reason, warn := none.codeCoverage(utils.CLITests{}, "go1.99.0"); enabled || warn || reason != "the command starts no Git worker" {
+		t.Fatalf("without a worker: enabled %t, reason %q, warn %t", enabled, reason, warn)
+	}
+	original := settingsWait
+	settingsWait = 100 * time.Millisecond
+	t.Cleanup(func() { settingsWait = original })
+	root := t.TempDir()
+	for _, dir := range []string{"repo/.git", "repo/pkg", "other/pkg"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inside := utils.CLITests{GOARCH: "arm64", Packages: []utils.CLITestPackage{{Dir: filepath.Join(root, "repo", "pkg")}}}
+	outside := utils.CLITests{GOARCH: "arm64", Packages: []utils.CLITestPackage{{Dir: filepath.Join(root, "other", "pkg")}}}
+	answer := func(settings utils.CLISettings) *utils.CLISettings { return &settings }
+	for _, tc := range []struct {
+		name    string
+		record  bool
+		answer  *utils.CLISettings
+		tests   utils.CLITests
+		enabled bool
+		reason  string
+		warn    bool
+	}{
+		{"one service enables code coverage", true, answer(utils.CLISettings{Requests: 2, Answers: 1, CodeCoverage: true}), inside, true, "", false},
+		{"no service enables it", true, answer(utils.CLISettings{Requests: 1, Answers: 1}), inside, false, "the settings do not enable code coverage", false},
+		{"every request failed", true, answer(utils.CLISettings{Requests: 1, Error: "unexpected status code 403"}), inside, false, "the settings request failed: unexpected status code 403", true},
+		{"no answer", true, nil, inside, false, "no settings answer within 100ms", true},
+		{"no Git record", false, nil, inside, false, "the Git record was not ready within 100ms", true},
+		{"another checkout", true, nil, outside, false, "no test package is in the invocation's Git checkout", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, lines := helperWorker(t, cligit.Exited)
+			if tc.record {
+				if err := utils.WriteCLIGitStateFile(w.state, utils.CLIGitRecordFile, utils.CLIGitRecord{GitFolder: filepath.Join(root, "repo", ".git")}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.answer != nil {
+				if err := utils.WriteCLIGitStateFile(w.state, utils.CLISettingsFile, *tc.answer); err != nil {
+					t.Fatal(err)
+				}
+			}
+			enabled, reason, warn := w.codeCoverage(tc.tests, "go1.99.0")
+			if enabled != tc.enabled || reason != tc.reason || warn != tc.warn {
+				t.Fatalf("enabled %t, reason %q, warn %t", enabled, reason, warn)
+			}
+			w.closeInput()
+			if !w.waitExit(30 * time.Second) {
+				t.Fatal("the worker did not exit")
+			}
+			// The worker gets the question, and the test processes'
+			// description, only for its own checkout.
+			asked := tc.record && tc.tests.Packages[0].Dir == inside.Packages[0].Dir
+			want := ""
+			if asked {
+				want = cligit.Settings + " go1.99.0\n"
+			}
+			if got := readLines(t, lines); got != want {
+				t.Fatalf("worker received %q, want %q", got, want)
+			}
+			var described utils.CLITests
+			err := utils.ReadCLIGitStateFile(w.state, utils.CLITestsFile, &described)
+			if asked && (err != nil || described.GOARCH != "arm64" || len(described.Packages) != 1) {
+				t.Fatalf("test description %+v, %v", described, err)
+			}
+			if !asked && !os.IsNotExist(err) {
+				t.Fatalf("test description written without the question: %v", err)
+			}
+		})
+	}
+}

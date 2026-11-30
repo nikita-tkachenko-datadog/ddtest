@@ -59,15 +59,15 @@ func newCoveragePayload() *coveragePayload {
 }
 
 // push pushes a new item into the stream.
-func (p *coveragePayload) push(testCoverageData *ciTestCoverageData) error {
+func (p *coveragePayload) push(record coverageRecord) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	startTime := time.Since(serializationOrigin)
 	defer func() {
 		p.serializationTime += time.Since(serializationOrigin) - startTime
 	}()
-	p.buf.Grow(testCoverageData.Msgsize())
-	if err := msgp.Encode(&p.buf, testCoverageData); err != nil {
+	p.buf.Grow(record.Msgsize())
+	if err := msgp.Encode(&p.buf, record); err != nil {
 		return err
 	}
 	p.count = p.count + 1

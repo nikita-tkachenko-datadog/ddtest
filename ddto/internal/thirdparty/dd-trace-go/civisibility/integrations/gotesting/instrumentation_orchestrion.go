@@ -430,6 +430,7 @@ func instrumentTestingTFuncWithSourceOptions(
 				markNoAutoRetryAncestors(currentT) // only a test that runs can be run again
 			}
 			if !execMeta.suppressUserTestBody {
+				openLineCoverageWindow(currentT, suite, test, execMeta)
 				bindNativeTestContext(currentT, test)
 				f(currentT)
 			}

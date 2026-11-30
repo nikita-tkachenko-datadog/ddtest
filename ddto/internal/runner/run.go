@@ -53,9 +53,10 @@ type goPackage struct {
 }
 type Overlay struct {
 	Replace      map[string]string
-	Testify      *LibraryEntry `json:",omitempty"`
-	Goleak       *LibraryEntry `json:",omitempty"`
-	Singleflight *LibraryEntry `json:",omitempty"`
+	Testify      *LibraryEntry      `json:",omitempty"`
+	Goleak       *LibraryEntry      `json:",omitempty"`
+	Singleflight *LibraryEntry      `json:",omitempty"`
+	LineCoverage *LineCoverageEntry `json:",omitempty"`
 }
 
 type Plan struct {
@@ -74,16 +75,19 @@ type Plan struct {
 	// fileCoverage reports that the build has file marks, and
 	// fileCoverageContext that they are context file coverage's.
 	fileCoverage, fileCoverageContext bool
-	singleflight                      bool
-	orchestrionChain                  string
-	launcher                          *goLauncher
-	orchestrion                       bool
-	mini                              bool
-	sdkCI                             bool
-	sdkMirrorDisabled                 bool
-	testify                           bool
-	goleak                            bool
-	compilerCache                     []string
+	// lineCoverage reports that the repository's packages compile with line
+	// coverage probes.
+	lineCoverage      bool
+	singleflight      bool
+	orchestrionChain  string
+	launcher          *goLauncher
+	orchestrion       bool
+	mini              bool
+	sdkCI             bool
+	sdkMirrorDisabled bool
+	testify           bool
+	goleak            bool
+	compilerCache     []string
 	// workspaceLock keeps a cached vendor workspace from being pruned.
 	workspaceLock *os.File
 	// gorootMirror runs go from a mirror of a toolchain in GOMODCACHE.
@@ -514,6 +518,24 @@ func prepare(ctx context.Context, dir string, opts options, runtime Runtime, pro
 	if e := checkTestingGOROOT(native.Dir, opts.environment, plan.gorootMirror); e != nil {
 		return plan, e
 	}
+	if plan.mini && opts.codeCoverage != nil {
+		// The backend's settings decide whether the packages build with line
+		// coverage probes, so the build waits for them.
+		tests := utils.CLITests{GOARCH: plan.tests.GOARCH, RunsEveryTest: plan.tests.RunsEveryTest}
+		for i := range packages {
+			if p := &packages[i]; p.Module != nil && runsPackageTests(p, opts, dir, runtimePackage) {
+				tests.Packages = append(tests.Packages, utils.CLITestPackage{Dir: p.Dir, ModulePath: p.Module.Path, ModuleDir: p.Module.Dir})
+			}
+		}
+		settingsPhase := debug.start("settings")
+		enabled, reason, warn := opts.codeCoverage(tests, testRuntimeVersion(ctx, dir, plan.goVersion, plan.goExperiment))
+		settingsPhase.finish(nil)
+		opts.lineCoverage = enabled
+		debug.printf("line coverage settings code_coverage=%t reason=%q", enabled, reason)
+		if warn {
+			plan.Warnings = append(plan.Warnings, "line coverage: "+reason+"; tests report no per-test lines")
+		}
+	}
 	timeoutRefusal := "the SDK runtime"
 	if plan.mini {
 		// testing calls Mini through variables that only Mini sets. A client
@@ -524,7 +546,14 @@ func prepare(ctx context.Context, dir string, opts options, runtime Runtime, pro
 		}
 		timeoutRefusal = timeoutHookRefusal(listed, replacements)
 	}
-	rewritten, e := transformTesting(native, replacements, timeoutRefusal == "", debug)
+	// A test that waits in t.Parallel gives up its line coverage slot, through
+	// a call that only a runtime with line coverage receives.
+	lineCoverageHookRefusal := ""
+	if opts.lineCoverage && plan.mini {
+		lineCoverageHookRefusal = miniHooksRefusal(listed, replacements, miniGotestingPackage, instrument.ParallelWaitHookRuntimeError)
+	}
+	parallelWait := opts.lineCoverage && plan.mini && lineCoverageHookRefusal == ""
+	rewritten, e := transformTesting(native, replacements, timeoutRefusal == "", parallelWait, debug)
 	if e != nil {
 		return plan, e
 	}
@@ -576,7 +605,7 @@ func prepare(ctx context.Context, dir string, opts options, runtime Runtime, pro
 	// Orchestrion may introduce SDK imports during compilation. Other builds
 	// need the gate only when the already resolved client graph contains it.
 	plan.sdkCI = plan.mini && (plan.orchestrion || sdkCI)
-	hooks := hooksForRuntime(runtime, rewritten.ParallelStop, rewritten.Timeout)
+	hooks := hooksForRuntime(runtime, rewritten.ParallelStop, rewritten.Timeout, rewritten.ParallelWait)
 	if plan.sdkCI {
 		if refusal := miniHooksRefusal(listed, replacements, miniTracerPackage, instrument.SDKMirrorRuntimeError); refusal != "" {
 			plan.sdkMirrorDisabled = true
@@ -639,14 +668,7 @@ func prepare(ctx context.Context, dir string, opts options, runtime Runtime, pro
 	runtimeImports := graph.imported(selectedRuntime)
 	internalImports := 0
 	for _, p := range packages {
-		// ddto lists testing itself; only the caller's patterns select its tests.
-		selectedTesting := p.ImportPath == "testing" && slices.ContainsFunc(opts.packages, func(pattern string) bool {
-			// A directory path, as $GOROOT/src/testing, names it too, and go
-			// cleans an import path, as testing/, first.
-			return matchPackagePattern(pattern, dir, &p) || path.Clean(pattern) == "testing" ||
-				filepath.IsAbs(pattern) && filepath.Clean(pattern) == p.Dir
-		})
-		if !selectedTesting && (p.ImportPath == "testing" || p.ImportPath == runtimePackage || len(p.TestGoFiles)+len(p.XTestGoFiles) == 0) {
+		if !runsPackageTests(&p, opts, dir, runtimePackage) {
 			continue
 		}
 		if p.Module == nil {
@@ -887,11 +909,50 @@ func prepare(ctx context.Context, dir string, opts options, runtime Runtime, pro
 			plan.Warnings = append(plan.Warnings, "--experimental-file-coverage: "+refusal+"; per-test coverage keeps Go's coverage counters")
 		}
 	}
+	var lineCoverage *LineCoverageEntry
+	if opts.lineCoverage {
+		phase := debug.start("line coverage")
+		var summary lineCoverageSummary
+		refusal := lineCoverageRefusal(&plan, opts, vendorProvided)
+		if refusal == "" {
+			refusal = lineCoverageHookRefusal
+		}
+		if refusal == "" {
+			// The build with tests also links what only tests import.
+			patterns := append([]string{"-deps", "-test"}, opts.packages...)
+			if opts.mod == "mod" && !plan.moduleWorkspace {
+				patterns = append([]string{"-mod=readonly"}, patterns...)
+			}
+			tested, e := listWith(fileCoverageListFields, patterns...)
+			if e != nil {
+				refusal = "the package query with tests failed: " + strings.SplitN(e.Error(), "\n", 2)[0]
+			} else {
+				excluded := []string{opts.environment.GOROOT, opts.environment.GOMODCACHE}
+				if plan.gorootMirror != nil {
+					excluded = append(excluded, plan.gorootMirror.root)
+				}
+				key, e := lineCoverageKey()
+				if e == nil {
+					lineCoverage, summary, refusal, e = prepareLineCoverage(tested, repositoryRoots(dir, listed), excluded, replacements, temp, plan.goVersion, key)
+				}
+				if e != nil {
+					phase.finish(e)
+					return plan, e
+				}
+			}
+		}
+		phase.finish(nil)
+		plan.lineCoverage = refusal == ""
+		debug.printf("line coverage installed=%t reason=%q packages=%d markers=%d", plan.lineCoverage, refusal, summary.packages, summary.markers)
+		if refusal != "" {
+			plan.Warnings = append(plan.Warnings, "line coverage: "+refusal+"; tests report no per-test lines")
+		}
+	}
 	plan.coverOverlay = needsCoverOverlay(dir, opts, packages, rewrittenPackages)
 	plan.File = filepath.Join(temp, "overlay.json")
 	plan.InstrumentedFiles = len(rewritten.Files)
 	writePhase := debug.start("write overlay")
-	encoded, e := json.Marshal(Overlay{Replace: replacements, Testify: testify, Goleak: goleak, Singleflight: singleflight})
+	encoded, e := json.Marshal(Overlay{Replace: replacements, Testify: testify, Goleak: goleak, Singleflight: singleflight, LineCoverage: lineCoverage})
 	if e != nil {
 		writePhase.finish(e)
 		return plan, e
@@ -908,7 +969,20 @@ func prepare(ctx context.Context, dir string, opts options, runtime Runtime, pro
 	return plan, nil
 }
 
-func transformTesting(native *goPackage, replacements map[string]string, timeout bool, debug *cliDebug) (result instrument.TestingSources, err error) {
+// runsPackageTests reports whether go test runs the tests of p, a package of
+// the caller's patterns.
+func runsPackageTests(p *goPackage, opts options, dir, runtimePackage string) bool {
+	// ddto lists testing itself; only the caller's patterns select its tests.
+	selectedTesting := p.ImportPath == "testing" && slices.ContainsFunc(opts.packages, func(pattern string) bool {
+		// A directory path, as $GOROOT/src/testing, names it too, and go
+		// cleans an import path, as testing/, first.
+		return matchPackagePattern(pattern, dir, p) || path.Clean(pattern) == "testing" ||
+			filepath.IsAbs(pattern) && filepath.Clean(pattern) == p.Dir
+	})
+	return selectedTesting || p.ImportPath != "testing" && p.ImportPath != runtimePackage && len(p.TestGoFiles)+len(p.XTestGoFiles) > 0
+}
+
+func transformTesting(native *goPackage, replacements map[string]string, timeout, parallelWait bool, debug *cliDebug) (result instrument.TestingSources, err error) {
 	phase := debug.start("instrument testing")
 	defer func() { phase.finish(err) }()
 	files := map[string][]byte{}
@@ -925,11 +999,7 @@ func transformTesting(native *goPackage, replacements map[string]string, timeout
 		files[path] = src
 	}
 	// Both Mini and the pinned SDK support fuzz seeds through this hook.
-	if timeout {
-		result, err = instrument.TransformWithTimeout(files)
-	} else {
-		result, err = instrument.TransformWithFuzz(files)
-	}
+	result, err = instrument.TransformWithOptions(files, instrument.TestingOptions{Timeout: timeout, ParallelWait: parallelWait})
 	if err != nil {
 		return result, err
 	}
@@ -1005,6 +1075,7 @@ func RunRuntime(ctx context.Context, args []string, cli CLIOptions, stdin io.Rea
 	if gitWorker == nil && cli.KeepCIState {
 		fmt.Fprintln(stderr, version.BuildLogPrefix+" INFO: --keep-ci-state: this command starts no Git worker, so it has no CI state")
 	}
+	opts.codeCoverage = gitWorker.codeCoverage
 	plan, interrupted, err := prepareInterruptibly(ctx, dir, opts, runtime, signals, stderr)
 	if err == nil {
 		defer func() {
@@ -1058,7 +1129,7 @@ func RunRuntime(ctx context.Context, args []string, cli CLIOptions, stdin io.Rea
 	}
 	var tool string
 	var env []string
-	if plan.coverOverlay || plan.testify || plan.goleak || plan.singleflight || plan.orchestrion || plan.sdkCI || plan.linkSignal {
+	if plan.coverOverlay || plan.testify || plan.goleak || plan.singleflight || plan.orchestrion || plan.sdkCI || plan.linkSignal || plan.lineCoverage {
 		executable, e := os.Executable()
 		if e != nil {
 			fmt.Fprintln(stderr, e)

@@ -233,7 +233,11 @@ with the test processes' Go version and architecture, for each service that
 their packages report. The read cache, scoped to the invocation for the worker
 and its test processes, hands them the responses, so the first test starts
 without waiting for the network: the requests overlap the link of its test
-binary. A test process whose request differs makes its own. `ddtest instrument` also hands
+binary. Before that, as soon as the CLI has listed the packages, it asks the
+worker for the same settings, and waits for the answer before it writes its
+overlay: they decide whether the build has
+[line coverage probes](#per-test-line-coverage). The test processes' own
+settings requests then come from the read cache too. A test process whose request differs makes its own. `ddtest instrument` also hands
 each test package's module to the test processes, which then start no
 `go list` for per-test coverage, LCOV reports or backfill.
 
@@ -717,3 +721,50 @@ On fiber's router benchmarks, in ns/op:
   running top-level tests one at a time dominates. `=context` keeps
   `t.Parallel()`, which takes fiber from 42.5 s to 35.0 s, close to the
   34.3 s of a run without per-test coverage.
+
+### Per-test line coverage
+
+When the backend's settings enable code coverage, `ddtest instrument` builds
+the repository's packages with a probe per basic block, and each test reports
+the lines that ran for it, with a line bitmap per file. It needs no `-cover`,
+keeps `t.Parallel()` and works with `-race`.
+
+**How the CLI decides.** The Git worker requests the settings of the test
+processes once the CLI has listed the packages, and the build waits up to ten
+seconds for the answer. Line coverage is built only when one of the services'
+settings has `code_coverage`. When the settings may enable it but the build
+goes without, the CLI prints
+`line coverage: <reason>; tests report no per-test lines`, for example when:
+- the worker has no Git record or no answer within ten seconds, or every
+  settings request failed;
+- no test package is in the invocation's Git checkout;
+- `--experimental-file-coverage` is set, Orchestrion's `-toolexec` builds, or
+  the CLI provides the vendored dependencies from its cache;
+- the selected runtime lacks the calls that the probes and `t.Parallel` need;
+- the test binary can load plugins, or an embed pattern would match a
+  generated file.
+
+The build has no probes either when the CLI starts no worker: with `-c`, `-n`,
+the SDK runtime, Bazel, or Test Optimization disabled. Only the
+[debug log](cli-debug.md) says why. Without probes, the test processes keep
+Go's coverage counters, as before.
+
+**What changes in the build.** The CLI's tool instruments each compile of a
+repository package. A probe stores a bit in the row of the goroutine's
+coverage slot, with an atomic store under `-race`. The CLI's edit of the
+runtime gives each goroutine the slot of the goroutine that starts it. The
+linker adds a table that maps each block to its lines, from a compile of the
+package without probes, so the lines are those that the compiler gives the
+code without them.
+
+**What a test reports.** Each top-level test and subtest opens a window
+before its body: its goroutine leases a slot, which the goroutines that it
+starts carry. While `t.Parallel` waits, the test gives the slot up. After the
+test's cleanups, Mini reads the slot's rows and sends one record for the
+execution, so a subtest's lines are in its own record, not its parent's.
+Executable examples, retries and executions whose coverage is suppressed get
+no window. Lines that run outside any window go to a record that the session
+shares, and so do the lines of package initializers, which also go to each
+test that runs code of their file. 127 executions can hold a slot at a time;
+one that finds none has no record, and Mini warns once at exit with their
+count.

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/utils"
 	"github.com/DataDog/ddtest/ddto/internal/toolwrap"
 )
 
@@ -109,6 +110,13 @@ type options struct {
 	// fileCoverage and fileCoverageContext are ddto's
 	// --experimental-file-coverage and its =context.
 	fileCoverage, fileCoverageContext bool
+	// lineCoverage builds the repository's packages with line coverage
+	// probes, as the backend's settings ask.
+	lineCoverage bool
+	// codeCoverage asks the backend's settings, before go test builds,
+	// whether they enable code coverage: see gitWorker.codeCoverage. nil
+	// leaves line coverage off.
+	codeCoverage func(tests utils.CLITests, goVersion string) (enabled bool, reason string, warn bool)
 	// coverProfile and outputDir are go test's -coverprofile and -outputdir.
 	coverProfile, outputDir string
 	// execSet records -exec, even empty: then go test uses no

@@ -87,6 +87,7 @@ func TestValidMode(t *testing.T) {
 		"testify": true, "cover": true, "goleak-cover": true, "testify-goleak-cover": true,
 		"singleflight": true, "goleak-singleflight": true, "testify-goleak-singleflight-cover": true,
 		"singleflight-cover-link": true, "mini-sdk-singleflight": true, "orchestrion-singleflight": true,
+		"linecov": true, "cover-linecov": true, "testify-cover-linecov-link": true, "linecov-cover": false,
 		"": false, "cover-testify": false, "singleflight-goleak": false, "goleak-goleak": false, "race": false,
 	} {
 		if got := toolwrap.ValidMode(mode); got != want {
@@ -106,5 +107,31 @@ func TestNeedsPlanForSingleflight(t *testing.T) {
 	}
 	if toolwrap.NeedsPlan("singleflight", compile, "example.com/other") || toolwrap.NeedsPlan("goleak", compile, toolwrap.SingleflightImport) {
 		t.Error("another package, or another mode, needs the singleflight plan")
+	}
+}
+
+// The linecov mode needs the plan for every link, and for the compiles of the
+// packages that carry a line coverage marker, or whose arguments are in a
+// response file.
+func TestNeedsPlanForLineCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		args []string
+		want bool
+	}{
+		{"linecov", []string{"/go/pkg/tool/link", "-o", "x.test", "x.a"}, true},
+		{"linecov", []string{"/go/pkg/tool/link", "-V=full"}, false},
+		{"linecov", []string{"/go/pkg/tool/compile", "-p", "x", "/repo/x/a.go", "/tmp/m/" + toolwrap.LineCoverageMarker + ".go"}, true},
+		{"linecov", []string{"/go/pkg/tool/compile", "-p", "x", "$WORK/b001/" + toolwrap.LineCoverageMarker + ".cover.go"}, true},
+		{"linecov", []string{"/go/pkg/tool/compile", "@/tmp/args"}, true},
+		{"linecov", []string{"/go/pkg/tool/compile", "-p", "x", "/repo/x/a.go"}, false},
+		{"linecov", []string{"/go/pkg/tool/compile", "-V=full"}, false},
+		{"cover", []string{"/go/pkg/tool/compile", "-p", "x", "/tmp/m/" + toolwrap.LineCoverageMarker + ".go"}, false},
+		{"cover", []string{"/go/pkg/tool/link", "-o", "x.test", "x.a"}, false},
+		{"linecov", []string{"/go/pkg/tool/asm", "-p", "x", "/tmp/m/" + toolwrap.LineCoverageMarker + ".go"}, false},
+	} {
+		if got := toolwrap.NeedsPlan(tc.mode, tc.args, "example.com/x"); got != tc.want {
+			t.Errorf("NeedsPlan(%q, %q) = %t, want %t", tc.mode, tc.args, got, tc.want)
+		}
 	}
 }

@@ -45,6 +45,11 @@ func selfCommand(executable, mode string, args ...string) []string {
 // once preparation is done; test processes then read Git themselves.
 var gitRecordWait = time.Second
 
+// settingsWait bounds how long the build waits for the worker's answer to the
+// settings request, which the worker sends once its Git record is ready.
+// Without an answer, the build has no line coverage probes.
+var settingsWait = 10 * time.Second
+
 // gitWorkerStopWait bounds how long a stopped worker takes to stop its git
 // commands and requests, record what it did not finish and close the
 // telemetry application; ddto then kills it.
@@ -276,6 +281,56 @@ func (w *gitWorker) handOff(tests utils.CLITests, launcher bool, goVersion strin
 	return []string{goenv.GitStateHandoff + "=" + w.state}
 }
 
+// codeCoverage asks the worker for the settings of the test processes that
+// tests describes, before go test builds, and reports whether one of them
+// enables code coverage. Otherwise reason says why the build has no line
+// coverage probes, and warn whether the answer was missing: then the
+// settings may have enabled code coverage.
+func (w *gitWorker) codeCoverage(tests utils.CLITests, goVersion string) (enabled bool, reason string, warn bool) {
+	if w == nil {
+		return false, "the command starts no Git worker", false
+	}
+	deadline := time.Now().Add(settingsWait)
+	record, ready := w.record(settingsWait)
+	if !ready {
+		return false, fmt.Sprintf("the Git record was not ready within %s", settingsWait), true
+	}
+	matched := false
+	for _, p := range tests.Packages {
+		if utils.SameCheckout(p.Dir, record.GitFolder) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		// The test processes would request with another checkout's commit.
+		return false, "no test package is in the invocation's Git checkout", true
+	}
+	if err := utils.WriteCLIGitStateFile(w.state, utils.CLITestsFile, tests); err != nil {
+		return false, "the test description was not written: " + err.Error(), true
+	}
+	if err := w.send(cligit.Settings + " " + goVersion); err != nil {
+		return false, "the Git worker stopped", true
+	}
+	var answer utils.CLISettings
+	if !w.waitState(utils.CLISettingsFile, &answer, time.Until(deadline)) {
+		select {
+		case <-w.exited:
+			return false, "the Git worker exited without a settings answer", true
+		default:
+		}
+		return false, fmt.Sprintf("no settings answer within %s", settingsWait), true
+	}
+	w.debug.printf("git worker settings requests=%d answers=%d code_coverage=%t error=%q", answer.Requests, answer.Answers, answer.CodeCoverage, answer.Error)
+	switch {
+	case answer.Answers == 0:
+		return false, "the settings request failed: " + answer.Error, true
+	case !answer.CodeCoverage:
+		return false, "the settings do not enable code coverage", false
+	}
+	return true, "", false
+}
+
 // recordMissingResults writes the results that a worker told to proceed did
 // not write before it exited, so test processes waiting for them continue. A
 // result that exists is kept, even when it cannot be read at once, as when
@@ -298,19 +353,26 @@ func (w *gitWorker) recordMissingResults() {
 // record waits up to timeout for the worker's Git record.
 func (w *gitWorker) record(timeout time.Duration) (utils.CLIGitRecord, bool) {
 	var record utils.CLIGitRecord
+	ready := w.waitState(utils.CLIGitRecordFile, &record, timeout)
+	return record, ready
+}
+
+// waitState waits up to timeout for the worker's state file name, and reads
+// it into value.
+func (w *gitWorker) waitState(name string, value any, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	delay := time.Millisecond
 	for {
-		if utils.ReadCLIGitStateFile(w.state, utils.CLIGitRecordFile, &record) == nil {
-			return record, true
+		if utils.ReadCLIGitStateFile(w.state, name, value) == nil {
+			return true
 		}
 		select {
 		case <-w.exited:
-			return record, utils.ReadCLIGitStateFile(w.state, utils.CLIGitRecordFile, &record) == nil
+			return utils.ReadCLIGitStateFile(w.state, name, value) == nil
 		default:
 		}
 		if !time.Now().Before(deadline) {
-			return record, false
+			return false
 		}
 		time.Sleep(delay)
 		delay = min(2*delay, 20*time.Millisecond)
