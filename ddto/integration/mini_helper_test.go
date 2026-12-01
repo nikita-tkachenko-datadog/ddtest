@@ -1,7 +1,6 @@
 package integration
 
 import (
-	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,8 +9,8 @@ import (
 // A test that calls t.Helper itself reports, through its logs, cleanups,
 // skips and subtests, the locations that go test reports: tRunner calls the
 // test's body, so testing walks the same frames. With retries, the retry
-// runner's attempt owner calls the body, and the report stops at its frame,
-// as ADAPTATIONS.md describes.
+// runner's attempt owner calls the body and is the attempt's runner for
+// testing's frame walk, so the locations stay the same.
 func TestMiniHelperMarksKeepLocations(t *testing.T) {
 	driver := sharedDriver(t, "..")
 	dir := t.TempDir()
@@ -78,22 +77,13 @@ func TestHelperCall(t *testing.T) { logHelper(t) }
 			t.Fatalf("plain go test reported no location for %q\n%s", message, out)
 		}
 	}
-	owner := ""
-	for _, site := range adaptedMiniCallSites {
-		if site.function == "integrations/gotesting.runFreshRetryAttemptOwner" && site.miniCall == "body(t)" {
-			owner = path.Base(site.mini)
-		}
-	}
-	if owner == "" {
-		t.Fatal("no adapted call site for the attempt owner's call of a body")
-	}
 	for _, tc := range []struct {
 		name  string
 		retry bool
 		want  map[string]string
 	}{
 		{"direct", false, plain},
-		{"retry-wrapper", true, map[string]string{"self": owner, "cleanup": owner, "skipped": owner, "sub": owner, "helper": plain["helper"]}},
+		{"retry-wrapper", true, plain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := executeProfile(t, dir, bin, []string{"-test.v"}, true, tc.retry, "")

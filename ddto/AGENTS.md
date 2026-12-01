@@ -67,7 +67,8 @@ files.
    different test binaries, so Go runs every package again. After that, a
    package whose result Go takes from its test cache runs no tests and sends
    nothing in that run, as with plain `go test`. A run whose results all come
-   from the cache, without relinking a test binary, makes no requests; a change
+   from the cache, without relinking a test binary, makes one request, the
+   settings request that decides the build; a change
    such as an edited comment relinks the binary, so the Git worker still sends
    its requests although no test runs. Add `-count=1` only if the project
    wants every test to report on every run.

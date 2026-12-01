@@ -203,10 +203,14 @@ func canonicalMiniStack(stack string) string {
 // Where testing's tRunner or the retry runner's attempt owner (runner) calls
 // an instrumented test function, the function runs up to the user's body and
 // the runner calls the body itself. The SDK frames of the closures that call
-// the body there (split) are not in Mini's stacks; see sdkSplitFrames.
+// the body there (split) are not in Mini's stacks; see sdkSplitFrames. A
+// site with splitAboveSplit is split only where it calls another split frame:
+// runRetryAttemptBody calls the instrumented function in the parent, but the
+// user's own test function in a process retry child, where Mini's stack keeps
+// it too.
 type adaptedCallSite struct {
 	function, mini, miniCall, sdk, sdkCall string
-	split, runner                          bool
+	split, runner, splitAboveSplit         bool
 }
 
 var adaptedMiniCallSites = []adaptedCallSite{
@@ -217,7 +221,7 @@ var adaptedMiniCallSites = []adaptedCallSite{
 	{function: "integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1.1", mini: "integrations/gotesting/instrumentation_orchestrion.go:283", miniCall: "body(currentT)", sdk: "integrations/gotesting/instrumentation_orchestrion.go:424", sdkCall: "f(currentT)", split: true},
 	{function: "integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1", mini: "integrations/gotesting/instrumentation_orchestrion.go:501", miniCall: "wrappedFunc(t)", sdk: "integrations/gotesting/instrumentation_orchestrion.go:430", sdkCall: "wrappedFunc(t)", split: true},
 	{function: "integrations/gotesting.wrapWithAdditionalFeatureMetadata.func1", mini: "integrations/gotesting/instrumentation.go:617", miniCall: "f(t)", sdk: "integrations/gotesting/instrumentation.go:614", sdkCall: "f(t)", split: true},
-	{function: "integrations/gotesting.runRetryAttemptBody", mini: "integrations/gotesting/retry_attempt_runner.go:494", miniCall: "target(t)", sdk: "integrations/gotesting/retry_attempt_runner.go:452", sdkCall: "target(t)", split: true},
+	{function: "integrations/gotesting.runRetryAttemptBody", mini: "integrations/gotesting/retry_attempt_runner.go:494", miniCall: "target(t)", sdk: "integrations/gotesting/retry_attempt_runner.go:452", sdkCall: "target(t)", split: true, splitAboveSplit: true},
 	{function: "integrations/gotesting.runFreshRetryAttemptOwner", mini: "integrations/gotesting/retry_attempt_runner.go:243", miniCall: "runRetryAttemptBody(attempt, t, target)", sdk: "integrations/gotesting/retry_attempt_runner.go:202", sdkCall: "runRetryAttemptBody(attempt, t, target)", runner: true},
 	{function: "integrations/gotesting.runFreshRetryAttemptOwner", mini: "integrations/gotesting/retry_attempt_runner.go:235", miniCall: "body(t)", sdk: "integrations/gotesting/retry_attempt_runner.go:202", sdkCall: "runRetryAttemptBody(attempt, t, target)", runner: true},
 }
@@ -238,13 +242,17 @@ type stackFrame struct {
 // that ends at the frame a runner calls, as Testify's assertion traces stop
 // before tRunner.
 func sdkSplitFrames(frames []stackFrame, endsAtRunner bool) []bool {
+	splitSite := func(site adaptedCallSite) bool { return site.split }
 	drop := make([]bool, len(frames))
 	for i := len(frames) - 1; i >= 0; i-- {
 		calledByRunner := endsAtRunner
 		if i+1 < len(frames) {
 			calledByRunner = drop[i+1] || runnerFrame(frames[i+1])
 		}
-		drop[i] = frames[i].sdk && calledByRunner && atSDKCallSite(frames[i], func(site adaptedCallSite) bool { return site.split })
+		callsSplitFrame := i > 0 && frames[i-1].sdk && atSDKCallSite(frames[i-1], splitSite)
+		drop[i] = frames[i].sdk && calledByRunner && atSDKCallSite(frames[i], func(site adaptedCallSite) bool {
+			return site.split && (callsSplitFrame || !site.splitAboveSplit)
+		})
 	}
 	return drop
 }
@@ -343,12 +351,17 @@ func TestCanonicalMiniStackDropsSDKSplitFrames(t *testing.T) {
 	runSubtest := sdkFrame("instrumentTestingTFuncWithSourceOptions.func1.1", "instrumentation_orchestrion.go:424")
 	instrumentedSubtest := sdkFrame("instrumentTestingTFuncWithSourceOptions.func1", "instrumentation_orchestrion.go:430")
 	instrumentedTest := sdkFrame("(*M).executeInternalTest.func1", "testing.go:864")
+	// A process retry child runs the user's test function below the attempt
+	// body, in the SDK and in Mini.
+	childAttempt := sdkFrame("runRetryAttemptBody", "retry_attempt_runner.go:452") + sdkFrame("runFreshRetryAttemptOwner", "retry_attempt_runner.go:202")
 	for _, c := range []struct{ name, sdk, mini string }{
 		{"test", test + instrumentedTest + tRunner + goexit, test + tRunner + goexit},
 		{"subtest", subtest + runSubtest + instrumentedSubtest + tRunner, subtest + tRunner},
 		{"metadata wrapper", subtest + runSubtest + sdkFrame("wrapWithAdditionalFeatureMetadata.func1", "instrumentation.go:614") + instrumentedSubtest + tRunner, subtest + tRunner},
 		{"retry attempt", test + instrumentedTest + sdkFrame("runRetryAttemptBody", "retry_attempt_runner.go:452") + sdkFrame("runFreshRetryAttemptOwner", "retry_attempt_runner.go:202") + goexit,
 			test + miniFrame("runFreshRetryAttemptOwner", "retry_attempt_runner.go:235") + goexit},
+		{"process retry child", test + childAttempt + goexit,
+			test + miniFrame("runRetryAttemptBody", "retry_attempt_runner.go:494") + miniFrame("runFreshRetryAttemptOwner", "retry_attempt_runner.go:243") + goexit},
 		{"retry wrapper of a subtest",
 			subtest + runSubtest + sdkFrame("runRetryAttemptCapabilityFallback", "instrumentation.go:1138") + sdkFrame("runTestWithRetry", "instrumentation.go:1011") + sdkFrame("applyAdditionalFeaturesToTestFunc.func2", "instrumentation.go:775") + instrumentedSubtest + tRunner,
 			subtest + miniFrame("instrumentTestingTFuncWithSourceOptions.func1.1", "instrumentation_orchestrion.go:283") + miniFrame("runRetryAttemptCapabilityFallback", "instrumentation.go:1142") + miniFrame("runTestWithRetry", "instrumentation.go:1015") + miniFrame("applyAdditionalFeaturesToTestFunc.func2", "instrumentation.go:779") + tRunner},
@@ -360,6 +373,9 @@ func TestCanonicalMiniStackDropsSDKSplitFrames(t *testing.T) {
 	unsplit := test + miniFrame("(*M).executeInternalTest.func1", "testing.go:752") + tRunner + goexit
 	if canonicalMiniStack(unsplit) == canonicalMiniStack(test+instrumentedTest+tRunner+goexit) {
 		t.Error("an extra frame of Mini's was hidden")
+	}
+	if canonicalMiniStack(test+miniFrame("runFreshRetryAttemptOwner", "retry_attempt_runner.go:235")+goexit) == canonicalMiniStack(test+childAttempt+goexit) {
+		t.Error("dropped the attempt body frame of a process retry child")
 	}
 	// A fuzz seed's instrumented function is not called by a runner.
 	seed := subtest + instrumentedSubtest + sdkFrame("instrumentTestingFuzzFunc.func1", "instrumentation_orchestrion.go:168") + tRunner
@@ -645,6 +661,37 @@ func TestTestifyDiagnosticsDropSDKSplitFrames(t *testing.T) {
 	seed := strings.Replace(sdkTrace, "\n\tError:", traceLine+"168\n\tError:", 1)
 	if !strings.Contains(canonicalTestifyDiagnostic(seed), "instrumentation_orchestrion.go:430") {
 		t.Error("dropped an SDK frame that no runner calls")
+	}
+}
+
+// Testify's stack paging lists frames below the test function, depending on
+// the stack's depth; only the CI runtime's lines among them are compared.
+func TestTestifyTraceDropsPagingLines(t *testing.T) {
+	line := func(location string) string { return "\n\t            \t\t\t\t" + location }
+	sdkLine := func(number string) string {
+		return line("/sdk/internal/civisibility/integrations/gotesting/instrumentation_orchestrion.go:" + number)
+	}
+	trace := func(lines ...string) string {
+		return "\n\tError Trace:\t/work/app_test.go:18" + strings.Join(lines, "") + "\n\tError:      \tfixture failed"
+	}
+	goexit := line("/goroot/src/runtime/asm_arm64.s:1039")
+	sdk := trace(sdkLine("424"), sdkLine("430"))
+	for _, c := range []struct{ name, mini, sdk string }{
+		{"runtime.goexit", trace(goexit), sdk},
+		{"reflect and testify", trace(), trace(line("/goroot/src/reflect/value.go:581"), line("/mod/github.com/stretchr/testify@v1.11.1/suite/suite.go:115"), sdkLine("424"), sdkLine("430"))},
+	} {
+		if got, want := canonicalTestifyDiagnostic(c.mini), canonicalTestifyDiagnostic(c.sdk); got != want {
+			t.Errorf("%s: %q\n%q", c.name, got, want)
+		}
+	}
+	for _, changed := range []string{
+		strings.Replace(trace(goexit), "app_test.go:18", "app_test.go:19", 1),
+		trace(line("/poc/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting/retry_attempt_runner.go:235")),
+		strings.Replace(trace(), "\tError Trace:\t", "\tError Trace:\t/work/helper.go:5"+line(""), 1),
+	} {
+		if canonicalTestifyDiagnostic(changed) == canonicalTestifyDiagnostic(sdk) {
+			t.Errorf("hid a difference: %q", changed)
+		}
 	}
 }
 

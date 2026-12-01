@@ -190,8 +190,10 @@ test processes of the same checkout, which then run no Git command for it.
 When `go test` runs every test package, as with `-count=1`, the worker compares
 the local commits with the backend's while `go test` builds; that request only
 reads. Otherwise the worker waits until `go test` links a test binary or a test
-process starts, so a run whose results all come from the cache sends no
-request. Go links a test binary only for a result outside its test cache, and
+process starts, so a run whose results all come from the cache sends no other
+request than the settings request that decides the build
+([Per-test line coverage](#per-test-line-coverage)). Go links a test binary
+only for a result outside its test cache, and
 `ddtest instrument` adds its tool to `go test` to tell the worker when that happens. Each of
 those tool calls starts the CLI's small wrapper first, about 1.2 ms
 ([phase 3](optimization-plan.md#phase-3-ddtos-startup-as-the-compiler-wrapper)).

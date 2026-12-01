@@ -387,7 +387,7 @@ func normalizeFuzzExampleEvents(events []map[string]any, fixture fuzzExampleFixt
 		delete(meta, "library_version")
 		delete(meta, "library_name")
 		if stack, ok := meta["error.stack"].(string); ok {
-			meta["error.stack"] = canonicalFuzzStack(stack)
+			meta["error.stack"] = canonicalFuzzStack(dropFuzzRuntimeFrames(stack, fixture.runtime == "mini"))
 		}
 		for _, key := range []string{"test.working_directory", "ci.workspace_path"} {
 			delete(meta, key)
@@ -456,6 +456,169 @@ func canonicalFuzzStack(stack string) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// Mini adds the closure that finishes an orchestrion-instrumented test
+// function: the split moves the work of the SDK's deferred call there. A fuzz
+// seed is not split, so its deferred call calls the closure, and the stack
+// that testing's Fail records when the runtime fails the seed has this one
+// frame more than the SDK's, as ADAPTATIONS.md describes.
+const (
+	fuzzSeedFinishFrame  = "integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1.2.3"
+	fuzzSeedDeferredCall = "integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1.1.1"
+)
+
+// dropFuzzRuntimeFrames removes, from a stack of the SDK fixture, the frames
+// that Mini's split of test functions removes (see sdkSplitFrames), and from a
+// stack of the Mini fixture, the finish frame of a seed that the runtime
+// failed (see fuzzSeedFinishFrames). Every other frame stays, so any other
+// extra or missing frame still fails the comparison. normalizeFuzzExampleEvents
+// has moved both runtimes' functions to ci-runtime/.
+func dropFuzzRuntimeFrames(stack string, mini bool) string {
+	lines := strings.Split(stack, "\n")
+	var frames []stackFrame
+	var starts []int
+	for i := 0; i+1 < len(lines); i++ {
+		if lines[i] == "" || strings.HasPrefix(lines[i], "\t") || !strings.HasPrefix(lines[i+1], "\t") {
+			continue
+		}
+		function := lines[i]
+		if strings.HasSuffix(function, ")") {
+			// debug.Stack writes the arguments after the function.
+			if at := strings.LastIndex(function, "("); at >= 0 {
+				function = function[:at]
+			}
+		}
+		frame := stackFrame{function: function}
+		if name, ok := strings.CutPrefix(function, "ci-runtime/civisibility/"); ok && !strings.Contains(function, "/fixtures/") {
+			location := strings.ReplaceAll(lines[i+1], "\\", "/")
+			if at := strings.LastIndex(location, " +0x"); at >= 0 {
+				location = location[:at]
+			}
+			if at := strings.LastIndex(location, "/civisibility/"); at >= 0 {
+				location = location[at+len("/civisibility/"):]
+			}
+			frame = stackFrame{function: name, location: location, sdk: !mini}
+		}
+		frames = append(frames, frame)
+		starts = append(starts, i)
+		i++
+	}
+	var drop []bool
+	if mini {
+		drop = fuzzSeedFinishFrames(frames)
+	} else {
+		drop = sdkSplitFrames(frames, false)
+	}
+	dropped := map[int]bool{}
+	for frame, ok := range drop {
+		if ok {
+			dropped[starts[frame]], dropped[starts[frame]+1] = true, true
+		}
+	}
+	kept := make([]string, 0, len(lines))
+	for i, line := range lines {
+		if !dropped[i] {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+// fuzzSeedFinishFrames selects, in a Mini stack, the finish frame of a seed
+// that the runtime failed: the stack starts at testing's Fail, the frames
+// between Fail and the finish closure are the runtime's cleanup handling, the
+// closure's caller is the deferred call of a function that no runner split,
+// and the stack runs through a seed's instrumented function.
+func fuzzSeedFinishFrames(frames []stackFrame) []bool {
+	drop := make([]bool, len(frames))
+	if len(frames) == 0 || frames[0].function != "testing.(*common).Fail" {
+		return drop
+	}
+	seed := false
+	for _, frame := range frames {
+		seed = seed || strings.HasPrefix(frame.function, "integrations/gotesting.instrumentTestingFuzzFunc.")
+	}
+	if !seed {
+		return drop
+	}
+	for i := 1; i+1 < len(frames); i++ {
+		switch frames[i].function {
+		case "integrations/gotesting.applyTestCleanupResult", "integrations/gotesting.runAndApplyTestCleanupWithDurationOptions":
+		case fuzzSeedFinishFrame:
+			drop[i] = frames[i+1].function == fuzzSeedDeferredCall
+			return drop
+		default:
+			return drop
+		}
+	}
+	return drop
+}
+
+// The SDK's split frames go where a runner calls them, and Mini's finish frame
+// only in a seed that the runtime failed; every other frame stays.
+func TestFuzzStackRuntimeFrameAllowances(t *testing.T) {
+	frame := func(root, function, location string) string {
+		return "ci-runtime/civisibility/integrations/gotesting." + function + "\n\t" + root + "/civisibility/integrations/gotesting/" + location + "\n"
+	}
+	sdk := func(function, location string) string {
+		return frame("/cache/github.com/!data!dog/dd-trace-go/v2@v2.12.0/internal", function, location)
+	}
+	mini := func(function, location string) string {
+		return frame("/work/ddto/internal/thirdparty/dd-trace-go", function, location)
+	}
+	canonical := func(stack string, mini bool) string { return canonicalFuzzStack(dropFuzzRuntimeFrames(stack, mini)) }
+	fail := "testing.(*common).Fail\n\t/goroot/src/testing/testing.go:1047\n"
+	tRunner := "testing.tRunner\n\t/goroot/src/testing/testing.go:2195\n"
+	fixture := "ci-runtime/civisibility/integrations/gotesting/fixtures/fuzzexamplesport/app."
+
+	subtest := fail + fixture + "FuzzSeedParallelFailure.func1.1\n\tfixture/app/app_test.go:103\n"
+	sdkSubtest := subtest + sdk("instrumentTestingTFuncWithSourceOptions.func1.1", "instrumentation_orchestrion.go:424") + sdk("instrumentTestingTFuncWithSourceOptions.func1", "instrumentation_orchestrion.go:430") + tRunner
+	if canonical(sdkSubtest, false) != canonical(subtest+tRunner, true) {
+		t.Error("the SDK's split frames below a subtest stayed")
+	}
+	if canonical(sdkSubtest, false) == canonical(subtest+mini("instrumentTestingTFuncWithSourceOptions.func1", "instrumentation_orchestrion.go:501")+tRunner, true) {
+		t.Error("an extra frame of Mini's was hidden")
+	}
+
+	// A seed's instrumented function is not called by a runner, so its frames
+	// stay in both stacks.
+	seed := func(frame func(string, string) string, wrapper, instrumented string) string {
+		return "runtime.Goexit\n\t/goroot/src/runtime/panic.go:694\n" +
+			"testing.(*common).SkipNow\n\t/goroot/src/testing/testing.go:1404\n" +
+			fixture + "FuzzSeedSkipLifecycle.func1\n\tfixture/app/lifecycle_test.go:78\n" +
+			frame("instrumentTestingFuzzFunc.func1.1", "instrumentation_orchestrion.go:168") +
+			frame("instrumentTestingTFuncWithSourceOptions.func1.1", wrapper) +
+			frame("instrumentTestingTFuncWithSourceOptions.func1", instrumented) +
+			frame("instrumentTestingFuzzFunc.func1", "instrumentation_orchestrion.go:170") + tRunner
+	}
+	sdkSeed := seed(sdk, "instrumentation_orchestrion.go:424", "instrumentation_orchestrion.go:430")
+	miniSeed := seed(mini, "instrumentation_orchestrion.go:283", "instrumentation_orchestrion.go:501")
+	cleanup := func(frame func(string, string) string) string {
+		return frame("applyTestCleanupResult", "instrumentation.go:1488") + frame("runAndApplyTestCleanupWithDurationOptions", "instrumentation.go:1400")
+	}
+	finish := mini("instrumentTestingTFuncWithSourceOptions.func1.2.3", "instrumentation_orchestrion.go:420")
+	deferred := func(frame func(string, string) string) string {
+		return frame("instrumentTestingTFuncWithSourceOptions.func1.1.1", "instrumentation_orchestrion.go:278")
+	}
+	want := canonical(fail+cleanup(sdk)+deferred(sdk)+sdkSeed, false)
+	if got := canonical(fail+cleanup(mini)+finish+deferred(mini)+miniSeed, true); got != want {
+		t.Errorf("a seed that the runtime's cleanup handling failed keeps the finish frame:\n%s\n%s", got, want)
+	}
+	if got := canonical(fail+finish+deferred(mini)+miniSeed, true); got != canonical(fail+deferred(sdk)+sdkSeed, false) {
+		t.Errorf("a seed that the finish closure failed keeps the finish frame:\n%s", got)
+	}
+	for name, stack := range map[string]string{
+		"not a seed":         fail + cleanup(mini) + finish + deferred(mini) + subtest + tRunner,
+		"not at Fail":        "testing.(*common).FailNow\n\t/goroot/src/testing/testing.go:1067\n" + cleanup(mini) + finish + deferred(mini) + miniSeed,
+		"user frame between": fail + fixture + "helper\n\tfixture/app/helper_test.go:9\n" + finish + deferred(mini) + miniSeed,
+		"another closure":    fail + cleanup(mini) + mini("instrumentTestingTFuncWithSourceOptions.func1.2.4", "instrumentation_orchestrion.go:420") + deferred(mini) + miniSeed,
+		"another caller":     fail + cleanup(mini) + finish + mini("instrumentTestingTFuncWithSourceOptions.func1.1", "instrumentation_orchestrion.go:283") + miniSeed,
+	} {
+		if strings.Count(canonical(stack, true), "\n") != strings.Count(canonicalFuzzStack(stack), "\n") {
+			t.Errorf("%s: a frame was dropped", name)
+		}
+	}
 }
 
 func TestFuzzExampleStackComparisonKeepsApplicationFrames(t *testing.T) {

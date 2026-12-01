@@ -278,27 +278,29 @@ func TestMiniCLIStateSharedRequests(t *testing.T) {
 		return counts, services
 	}
 
-	// When every result comes from Go's test cache, nothing is requested.
+	// When every result comes from Go's test cache, only the settings request
+	// that decides the build is made, before go test builds.
 	// The sub package's result can be cached, as in TestMiniCLITelemetry.
 	// ddto's tool, which signals a test binary's link, keeps Go's cache.
+	onlySettings := func(counts map[string]int) bool { return len(counts) == 1 && counts["settings"] == 1 }
 	cachedEnv := featureEnv(t, server.URL)
 	runCached(cachedEnv, "-run=^TestSub$", "./sub")
-	if out, counts, _ := runCached(cachedEnv, "-run=^TestSub$", "./sub"); !strings.Contains(out, "(cached)") || len(counts) != 0 || zipFiles(t, archive)["linking"] {
-		t.Fatalf("a cached run made requests %v or linked:\n%s", counts, out)
+	if out, counts, _ := runCached(cachedEnv, "-run=^TestSub$", "./sub"); !strings.Contains(out, "(cached)") || !onlySettings(counts) || zipFiles(t, archive)["linking"] {
+		t.Fatalf("a cached run made requests %v, want only the settings request, or linked:\n%s", counts, out)
 	}
 	// So with cacheable test flags after -args, which go test hands to the
 	// test binary as they are.
 	runCached(cachedEnv, "./sub", "-args", "-test.run=^TestSub$")
-	if out, counts, _ := runCached(cachedEnv, "./sub", "-args", "-test.run=^TestSub$"); !strings.Contains(out, "(cached)") || len(counts) != 0 {
-		t.Fatalf("a cached run with -args made requests %v:\n%s", counts, out)
+	if out, counts, _ := runCached(cachedEnv, "./sub", "-args", "-test.run=^TestSub$"); !strings.Contains(out, "(cached)") || !onlySettings(counts) {
+		t.Fatalf("a cached run with -args made requests %v, want only the settings request:\n%s", counts, out)
 	}
 	// -o makes go test link the test binary to save it, even for a cached
 	// result: the worker waits for a test process, and none runs.
 	// A new path makes go test link again.
 	saved := t.TempDir()
 	runCached(cachedEnv, "-o", filepath.Join(saved, "first.test"), "-run=^TestSub$", "./sub")
-	if out, counts, _ := runCached(cachedEnv, "-o", filepath.Join(saved, "second.test"), "-run=^TestSub$", "./sub"); !strings.Contains(out, "(cached)") || len(counts) != 0 || zipFiles(t, archive)["linking"] {
-		t.Fatalf("a cached run with -o made requests %v or signalled a link:\n%s", counts, out)
+	if out, counts, _ := runCached(cachedEnv, "-o", filepath.Join(saved, "second.test"), "-run=^TestSub$", "./sub"); !strings.Contains(out, "(cached)") || !onlySettings(counts) || zipFiles(t, archive)["linking"] {
+		t.Fatalf("a cached run with -o made requests %v, want only the settings request, or signalled a link:\n%s", counts, out)
 	}
 	// With one result outside the cache, go test links that package's test
 	// binary, which tells the worker to request; the root package's result is

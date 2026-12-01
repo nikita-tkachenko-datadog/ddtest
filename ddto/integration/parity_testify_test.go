@@ -282,6 +282,7 @@ func canonicalTestifyDiagnostic(text string) string {
 		lines[i] = line
 		stackLines[i], traceLines[i] = stack, assertionTrace
 	}
+	lines, sdkLines, stackLines, traceLines = withoutTestifyPagingLines(lines, sdkLines, stackLines, traceLines)
 	dropped := testifySplitFrameLines(lines, sdkLines, stackLines, traceLines)
 	kept := make([]string, 0, len(lines))
 	for i, line := range lines {
@@ -290,6 +291,54 @@ func canonicalTestifyDiagnostic(text string) string {
 		}
 	}
 	return strings.Join(kept, "\n")
+}
+
+// withoutTestifyPagingLines removes the assertion trace lines that Testify's
+// stack paging adds below the test function. Testify v1.11.1 and v1.12.1 read
+// the stack 10 frames at a time, and CallerInfo's stops at the test function
+// and at tRunner end only the current batch, so the frames below the test
+// function that later batches hold are listed too, depending on the stack's
+// depth modulo 10. Those are the lines after a trace's last _test.go line,
+// except the CI runtime's: they stay, so an extra frame of Mini's still fails
+// a comparison.
+func withoutTestifyPagingLines(lines []string, sdkLines, stackLines, traceLines []bool) ([]string, []bool, []bool, []bool) {
+	paging := map[int]bool{}
+	for start := 0; start < len(lines); {
+		if !traceLines[start] {
+			start++
+			continue
+		}
+		end := start + 1
+		for end < len(lines) && traceLines[end] && !strings.HasPrefix(strings.TrimSpace(lines[end]), "Error Trace:") {
+			end++
+		}
+		last := -1
+		for i := start; i < end; i++ {
+			if strings.Contains(lines[i], "_test.go:") {
+				last = i
+			}
+		}
+		for i := last + 1; last >= 0 && i < end; i++ {
+			if !strings.Contains(lines[i], "ci-runtime/civisibility/") {
+				paging[i] = true
+			}
+		}
+		start = end
+	}
+	if len(paging) == 0 {
+		return lines, sdkLines, stackLines, traceLines
+	}
+	var keptLines []string
+	var keptSDK, keptStack, keptTrace []bool
+	for i := range lines {
+		if !paging[i] {
+			keptLines = append(keptLines, lines[i])
+			keptSDK = append(keptSDK, sdkLines[i])
+			keptStack = append(keptStack, stackLines[i])
+			keptTrace = append(keptTrace, traceLines[i])
+		}
+	}
+	return keptLines, keptSDK, keptStack, keptTrace
 }
 
 // testifySplitFrameLines returns the lines of the SDK frames that Mini's split

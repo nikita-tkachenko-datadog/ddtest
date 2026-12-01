@@ -107,6 +107,7 @@
       "TestTestifyContractInvalidatesOnlyTestingDependents",
       "TestTestifyDiagnosticsDropSDKSplitFrames",
       "TestTestifyMovedCallSitesInFormattedDiagnostics",
+      "TestTestifyTraceDropsPagingLines",
       "TestTestifyV130IsInstrumentedByItsCode",
       "TestWorkspaceCommandPreservesLogicalWorkingDirectory"
     ],
@@ -186,6 +187,7 @@
       "TestFuzzExampleStackComparisonKeepsApplicationFrames",
       "TestFuzzFixtureCacheIsolation",
       "TestFuzzRootStackAliasIsLimitedToThePort",
+      "TestFuzzStackRuntimeFrameAllowances",
       "TestMiniFuzzExampleLifecycle",
       "TestMiniPublicFuzzExampleAPI",
       "TestMiniToolchainFeatures"

@@ -487,7 +487,9 @@ Changes to the port's other files:
   its payloads with Go's counters.
 - `cligit.go` answers a `settings` line before `proceed`: the worker
   requests the settings of the test processes and writes `settings.json`,
-  which the CLI reads before it builds.
+  which the CLI reads before it builds. The CLI asks in every run that starts
+  the worker, so a run whose results all come from Go's test cache sends that
+  request, one per test process client, where upstream's CLI sent none.
 
 Checks: the collector's unit tests in `line_coverage_test.go`, among them
 `TestLineCoverageWindowRecord`, `TestLineCoverageSubtestWindows`,
@@ -1460,7 +1462,9 @@ request before their first test (see
 [Requests from ddto's CLI](#requests-from-ddtos-cli)): while go test builds
 when go test runs every test package, otherwise once a test process marks the
 state `used`, so that a run whose results all come from Go's test cache sends
-no request. It unshallows, packs and uploads only after a test process marks
+no request but the settings request that decides the build (see
+[Per-test line coverage](#per-test-line-coverage)). It unshallows, packs and
+uploads only after a test process marks
 the state `used`. Its settings
 decide the impacted-tests state after the upload. When go test takes every
 result from its cache, no process uses the state and the worker cancels its
@@ -1698,7 +1702,9 @@ differ, ddto takes the canonical list from `go tool compile -V`, about 6 ms, and
 appends it as the linker does (`testRuntimeVersion` in
 `internal/runner/environment.go`).
 
-A run whose results all come from Go's test cache sends no request. ddto parses
+A run whose results all come from Go's test cache sends only the settings
+request that decides the build, one per test process client (see
+[Per-test line coverage](#per-test-line-coverage)). ddto parses
 go test's arguments as go test does (`internal/runner/options.go`) and records
 in `tests.json` whether go test runs every test package (`RunsEveryTest`): in
 local directory mode, or when a test binary gets an argument outside go test's
@@ -1749,8 +1755,9 @@ Checks: `TestCLIReadCacheScopeIdentity`, `TestCLITestProcessClients`,
 a test process that makes no request of its own, also with services from
 CODEOWNERS, and `integration/TestMiniCLIStateSharedRequests`, which checks one
 request per endpoint, or per service, in a `ddtest instrument test` run that runs every
-test, also with `GOEXPERIMENT`, none in a run whose results all come from the
-cache, also with cacheable flags after `-args` and with `-o`, a `linking` mark
+test, also with `GOEXPERIMENT`, only the settings request in a run whose
+results all come from the cache, also with cacheable flags after `-args` and
+with `-o`, a `linking` mark
 only in a run with a result outside the cache, ddto's `tests.json` and the removed cache
 directory.
 
@@ -3290,27 +3297,36 @@ The split moves lines of `testing.go`, `instrumentation_orchestrion.go`,
 Parity maps each moved call site to the pinned SDK's line
 (`adaptedMiniCallSites` in `integration/mini_test.go`). It drops the SDK's
 frames at split call sites that a runner calls, directly or through other such
-frames (`sdkSplitFrames`). Mini's frames are never dropped, so a test that Mini
-fails to split fails parity.
+frames (`sdkSplitFrames`). `runRetryAttemptBody` is such a site only where it
+calls the instrumented function: a process retry child gives it the user's
+test function, in the SDK and in Mini. Mini's frames are never dropped, so a
+test that Mini fails to split fails parity.
 
 What stays different from `go test`:
 
 - Under the retry runner (automatic retries, EFD retries of new or modified
   tests, attempt-to-fix and quarantined tests with retries), the frame below
   the test function is `runFreshRetryAttemptOwner`, not `testing.tRunner`. The
-  depth is the same, so only a test that checks the name of its caller sees it;
-  a test that calls `t.Helper()` itself reports the owner's line.
+  depth is the same, so only a test that checks the name of its caller sees it.
+  The owner is the attempt's runner for testing's frame walk
+  (`setRetryAttemptRunner`), so a test that calls `t.Helper()` itself reports
+  the locations that `go test` reports.
 - When the fresh retry runtime is refused, `runTestWithRetry` calls the test
   through `runRetryAttemptCapabilityFallback` on tRunner's goroutine, 4 to 5
   frames deeper than plain. That is always the case for a subtest that Test
   Management lists by exact name (`selected_subtest_fresh_layout_unavailable`),
   and for a test whose retry wrapper meets an unsupported testing layout,
   synctest or an active fuzz run.
-- In a process retry child (process mode is opt-in), a subtest runs below
+- In a process retry child (process mode is opt-in), a top-level test runs
+  below `runRetryAttemptBody`, as in the pinned SDK, and a subtest below
   `instrumentProcessRetryChildSubtest`'s closure: one frame deeper, more for a
   quarantined test in a race child.
 - Fuzz seeds are not split: `instrumentTestingFuzzFunc` calls the instrumented
-  function, which calls the body.
+  function, which calls the body. A seed that the cleanup handling fails has
+  one frame more in its error stack than with the pinned SDK: the closure that
+  finishes the test (`instrumentTestingTFuncWithSourceOptions.func1.2.3`),
+  between the deferred call and the cleanup handling. The user's frames and the
+  seed's result are the same.
 
 Cost, estimated from the code and not measured: a subtest that tRunner splits
 takes about 8 to 9 more allocations and 2 to 3 `sync.Map` operations for its
