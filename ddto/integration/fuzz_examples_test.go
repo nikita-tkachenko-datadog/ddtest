@@ -555,8 +555,57 @@ func fuzzSeedFinishFrames(frames []stackFrame) []bool {
 	return drop
 }
 
+// When a seed's body returns, Mini's runSubtest calls the finish closure
+// itself, where the SDK's runSubtest runs its deferred call. The stack then has
+// the SDK's depth, with the closure's name in place of the deferred call's. Of
+// the fixture's tests, only the root of FuzzFatalSeedCleanup records that
+// stack: its seed returns, its seed's cleanup panics, and testing's Fail, which
+// Orchestrion instruments, records the stack for the root's event.
+const (
+	fuzzSeedReturnedTest = "FuzzFatalSeedCleanup"
+	fuzzSeedRunSubtest   = "integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1.1"
+)
+
+// renameReturnedSeedFinishFrame gives the finish frame the name of the SDK's
+// deferred call, in the stack of fuzzSeedReturnedTest's event among Mini's
+// normalized events, when the stack starts with exactly these frames: Fail,
+// the cleanup handling, the finish closure, runSubtest, the instrumented
+// function and the seed's instrumented function. Every other event and stack
+// stays as it is.
+func renameReturnedSeedFinishFrame(events []map[string]any) {
+	frames := []string{
+		"testing.(*common).Fail",
+		"ci-runtime/civisibility/integrations/gotesting.applyTestCleanupResult",
+		"ci-runtime/civisibility/integrations/gotesting.runAndApplyTestCleanupWithDurationOptions",
+		"ci-runtime/civisibility/" + fuzzSeedFinishFrame,
+		"ci-runtime/civisibility/" + fuzzSeedRunSubtest,
+		"ci-runtime/civisibility/integrations/gotesting.instrumentTestingTFuncWithSourceOptions.func1",
+		"ci-runtime/civisibility/integrations/gotesting.instrumentTestingFuzzFunc.func1",
+	}
+	const finishFrame = 3
+	for _, event := range events {
+		content, _ := event["content"].(map[string]any)
+		meta, _ := content["meta"].(map[string]any)
+		stack, ok := meta["error.stack"].(string)
+		if !ok || meta["test.name"] != fuzzSeedReturnedTest {
+			continue
+		}
+		// Each frame is a function line and a location line.
+		lines := strings.Split(stack, "\n")
+		matches := len(lines) >= 2*len(frames)
+		for i := 0; matches && i < len(frames); i++ {
+			matches = lines[2*i] == frames[i] && strings.HasPrefix(lines[2*i+1], "\t")
+		}
+		if matches {
+			lines[2*finishFrame] = "ci-runtime/civisibility/" + fuzzSeedDeferredCall
+			meta["error.stack"] = strings.Join(lines, "\n")
+		}
+	}
+}
+
 // The SDK's split frames go where a runner calls them, and Mini's finish frame
-// only in a seed that the runtime failed; every other frame stays.
+// only in a seed that the runtime failed; every other frame stays. The finish
+// frame takes the deferred call's name only in FuzzFatalSeedCleanup's event.
 func TestFuzzStackRuntimeFrameAllowances(t *testing.T) {
 	frame := func(root, function, location string) string {
 		return "ci-runtime/civisibility/integrations/gotesting." + function + "\n\t" + root + "/civisibility/integrations/gotesting/" + location + "\n"
@@ -619,6 +668,57 @@ func TestFuzzStackRuntimeFrameAllowances(t *testing.T) {
 			t.Errorf("%s: a frame was dropped", name)
 		}
 	}
+
+	// The retry runner calls a seed's instrumented function, which calls the
+	// seed's body itself, so its frames stay in both stacks.
+	retried := func(frame func(string, string) string, runSubtest, attempt, owner string) string {
+		return fixture + "FuzzManagedSeeds.func1\n\tfixture/app/app_test.go:136\n" +
+			"reflect.Value.call\n\t/goroot/src/reflect/value.go:586\n" + "reflect.Value.Call\n\t/goroot/src/reflect/value.go:369\n" +
+			frame("instrumentTestingFuzzFunc.func1.1", "instrumentation_orchestrion.go:168") +
+			frame("instrumentTestingTFuncWithSourceOptions.func1.1", runSubtest) +
+			frame("runRetryAttemptBody", attempt) + frame("runFreshRetryAttemptOwner", owner)
+	}
+	want = canonical(retried(sdk, "instrumentation_orchestrion.go:424", "retry_attempt_runner.go:452", "retry_attempt_runner.go:202"), false)
+	if got := canonical(retried(mini, "instrumentation_orchestrion.go:283", "retry_attempt_runner.go:494", "retry_attempt_runner.go:243"), true); got != want {
+		t.Errorf("dropped the SDK's frames of a seed that the retry runner runs:\n%s\n%s", got, want)
+	}
+
+	// Where FuzzFatalSeedCleanup's seed returned, runSubtest calls the finish
+	// closure, and the SDK's stack has the deferred call in its place. Only that
+	// test's event, with exactly that stack, takes the deferred call's name.
+	returned := func(frame func(string, string) string, runSubtest, instrumented string) string {
+		return frame("instrumentTestingTFuncWithSourceOptions.func1.1", runSubtest) +
+			frame("instrumentTestingTFuncWithSourceOptions.func1", instrumented) +
+			frame("instrumentTestingFuzzFunc.func1", "instrumentation_orchestrion.go:170") +
+			"reflect.Value.call\n\t/goroot/src/reflect/value.go:586\n" + tRunner
+	}
+	sdkReturned := canonical(fail+cleanup(sdk)+deferred(sdk)+returned(sdk, "instrumentation_orchestrion.go:427", "instrumentation_orchestrion.go:430"), false)
+	miniReturnedFrames := returned(mini, "instrumentation_orchestrion.go:286", "instrumentation_orchestrion.go:501")
+	miniReturned := canonical(fail+cleanup(mini)+finish+miniReturnedFrames, true)
+	renamed := func(name, stack string) string {
+		events := []map[string]any{{"content": map[string]any{"meta": map[string]any{"test.name": name, "error.stack": stack}}}}
+		renameReturnedSeedFinishFrame(events)
+		return events[0]["content"].(map[string]any)["meta"].(map[string]any)["error.stack"].(string)
+	}
+	if got := renamed(fuzzSeedReturnedTest, miniReturned); got != sdkReturned {
+		t.Errorf("the returned seed's finish frame kept its name:\n%s\n%s", got, sdkReturned)
+	}
+	for name, c := range map[string]struct{ test, stack string }{
+		"another test":     {"FuzzFatalSeedBodyCleanup", fail + cleanup(mini) + finish + miniReturnedFrames},
+		"the seed's event": {fuzzSeedReturnedTest + "/seed#0", fail + cleanup(mini) + finish + miniReturnedFrames},
+		"another closure":  {fuzzSeedReturnedTest, fail + cleanup(mini) + mini("instrumentTestingTFuncWithSourceOptions.func1.2.4", "instrumentation_orchestrion.go:420") + miniReturnedFrames},
+		"no cleanup":       {fuzzSeedReturnedTest, fail + finish + miniReturnedFrames},
+		"a retried seed": {fuzzSeedReturnedTest, fail + cleanup(mini) + finish + mini("instrumentTestingTFuncWithSourceOptions.func1.1", "instrumentation_orchestrion.go:286") +
+			mini("runRetryAttemptBody", "retry_attempt_runner.go:494") + mini("runFreshRetryAttemptOwner", "retry_attempt_runner.go:243")},
+	} {
+		stack := canonical(c.stack, true)
+		if strings.Count(stack, "\n") != strings.Count(c.stack, "\n") {
+			t.Fatalf("%s: a frame was dropped", name)
+		}
+		if renamed(c.test, stack) != stack {
+			t.Errorf("%s: a frame was renamed", name)
+		}
+	}
 }
 
 func TestFuzzExampleStackComparisonKeepsApplicationFrames(t *testing.T) {
@@ -632,6 +732,29 @@ func TestFuzzExampleStackComparisonKeepsApplicationFrames(t *testing.T) {
 			t.Fatal("source or function mismatch hidden")
 		}
 	}
+}
+
+// rowsOnlyInEach returns the rows of a that b lacks and the rows of b that a
+// lacks, counting repeated rows.
+func rowsOnlyInEach(a, b []string) (onlyA, onlyB []string) {
+	count := map[string]int{}
+	for _, row := range b {
+		count[row]++
+	}
+	for _, row := range a {
+		if count[row] > 0 {
+			count[row]--
+		} else {
+			onlyA = append(onlyA, row)
+		}
+	}
+	for _, row := range b {
+		if count[row] > 0 {
+			count[row]--
+			onlyB = append(onlyB, row)
+		}
+	}
+	return onlyA, onlyB
 }
 
 func TestFuzzExampleParity(t *testing.T) {
@@ -650,6 +773,9 @@ func TestFuzzExampleParity(t *testing.T) {
 						actual, miniWall := runFuzzExampleScenario(t, mini, scenario, deferred)
 						a := normalizeFuzzExampleEvents(expected, sdk)
 						b := alignMiniTestCommands(a, normalizeFuzzExampleEvents(actual, mini), fuzzExampleInvocation(mini, scenario))
+						if mode == "orchestrion" && scenario == "fatal-shutdown" {
+							renameReturnedSeedFinishFrame(b)
+						}
 						ac, err := countCIEvents(a)
 						if err != nil {
 							t.Fatal(err)
@@ -665,12 +791,11 @@ func TestFuzzExampleParity(t *testing.T) {
 						// and hierarchy. Compare CI attributes with per-process IDs excluded.
 						x, y := ciWireEvents(a), ciWireEvents(b)
 						if !reflect.DeepEqual(x, y) {
-							for i := range x {
-								if i >= len(y) || x[i] != y[i] {
-									t.Fatalf("wire parity row %d\nSDK=%s\nMini=%s", i, x[i], y[i])
-								}
-							}
-							t.Fatal("wire parity multiplicity differs")
+							// The rows are sorted, so the first index where they differ can
+							// pair rows of different tests. Print the rows that differ.
+							onlySDK, onlyMini := rowsOnlyInEach(x, y)
+							t.Fatalf("wire parity: %d rows only in the SDK's events, %d only in Mini's\nSDK only:\n%s\nMini only:\n%s",
+								len(onlySDK), len(onlyMini), strings.Join(onlySDK, "\n"), strings.Join(onlyMini, "\n"))
 						}
 						results = append(results, fuzzExampleResult{Scenario: scenario, Mode: mode, Deferred: deferred, SDK: ac, Mini: bc, Timing: parityTiming{binaryTimingScope, sdkWall.Nanoseconds(), miniWall.Nanoseconds()}, Status: "passed"})
 					})

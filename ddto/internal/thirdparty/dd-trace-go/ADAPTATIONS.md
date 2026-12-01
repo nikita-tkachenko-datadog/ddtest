@@ -3340,8 +3340,10 @@ Parity maps each moved call site to the pinned SDK's line
 frames at split call sites that a runner calls, directly or through other such
 frames (`sdkSplitFrames`). `runRetryAttemptBody` is such a site only where it
 calls the instrumented function: a process retry child gives it the user's
-test function, in the SDK and in Mini. Mini's frames are never dropped, so a
-test that Mini fails to split fails parity.
+test function, in the SDK and in Mini. A frame that calls a fuzz seed's body
+is not such a site, even below the retry runner, since no runner splits a
+seed. Mini's frames are never dropped, so a test that Mini fails to split
+fails parity.
 
 What stays different from `go test`:
 
@@ -3363,11 +3365,16 @@ What stays different from `go test`:
   `instrumentProcessRetryChildSubtest`'s closure: one frame deeper, more for a
   quarantined test in a race child.
 - Fuzz seeds are not split: `instrumentTestingFuzzFunc` calls the instrumented
-  function, which calls the body. A seed that the cleanup handling fails has
-  one frame more in its error stack than with the pinned SDK: the closure that
-  finishes the test (`instrumentTestingTFuncWithSourceOptions.func1.2.3`),
-  between the deferred call and the cleanup handling. The user's frames and the
-  seed's result are the same.
+  function, which calls the body. The error stack of a seed that the cleanup
+  handling fails shows the closure that finishes the test
+  (`instrumentTestingTFuncWithSourceOptions.func1.2.3`). Where the seed's body
+  panicked or called `Goexit`, the closure is one frame more than with the
+  pinned SDK, between the deferred call and the cleanup handling. Where the
+  body returned, `runSubtest` calls the closure, which takes the place of the
+  SDK's deferred call: the depth is the same and one frame's name differs.
+  Fuzz parity gives the closure the deferred call's name only in the root
+  event of the fixture's `FuzzFatalSeedCleanup`, the one test that records
+  that stack. The user's frames and the seed's result are the same.
 
 Cost, estimated from the code and not measured: a subtest that tRunner splits
 takes about 8 to 9 more allocations and 2 to 3 `sync.Map` operations for its
@@ -3379,6 +3386,6 @@ Checks: `TestTestBodyRegistry`, `TestDeferredCallStackSkipStartsAtThePanic` and
 `TestTransformTestBodyKeepsTRunnerLines` and
 `TestTransformTestBodyOnlyForTheKnownTRunner` in `instrument`;
 `TestMiniRuntimePassesEveryRuntimeCheck` in `runner`;
-`TestCanonicalMiniStackDropsSDKSplitFrames`,
+`TestCanonicalMiniStackDropsSDKSplitFrames`, `TestFuzzStackRuntimeFrameAllowances`,
 `TestTestifyDiagnosticsDropSDKSplitFrames` and `TestMiniHelperMarksKeepLocations`
 in `integration`.

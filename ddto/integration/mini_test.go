@@ -235,23 +235,33 @@ type stackFrame struct {
 	sdk bool
 }
 
+// fuzzSeedBody is the closure through which instrumentTestingFuzzFunc calls a
+// fuzz seed's function, in the SDK and in Mini.
+const fuzzSeedBody = "integrations/gotesting.instrumentTestingFuzzFunc.func1.1"
+
 // sdkSplitFrames reports which of frames, innermost first, are SDK frames
 // that Mini's split of test functions removes: a split call site whose caller
 // is a runner or another such frame. Mini's own frames stay, so an extra
 // frame in Mini's stack still fails a comparison. endsAtRunner is for a list
 // that ends at the frame a runner calls, as Testify's assertion traces stop
-// before tRunner.
+// before tRunner. No runner splits a fuzz seed, so a frame that calls a
+// seed's body is not a split frame, even where the retry runner calls it.
 func sdkSplitFrames(frames []stackFrame, endsAtRunner bool) []bool {
-	splitSite := func(site adaptedCallSite) bool { return site.split }
+	split := func(i int, selected func(adaptedCallSite) bool) bool {
+		callsSeedBody := i > 0 && frames[i-1].function == fuzzSeedBody
+		return frames[i].sdk && !callsSeedBody && atSDKCallSite(frames[i], func(site adaptedCallSite) bool {
+			return site.split && selected(site)
+		})
+	}
 	drop := make([]bool, len(frames))
 	for i := len(frames) - 1; i >= 0; i-- {
 		calledByRunner := endsAtRunner
 		if i+1 < len(frames) {
 			calledByRunner = drop[i+1] || runnerFrame(frames[i+1])
 		}
-		callsSplitFrame := i > 0 && frames[i-1].sdk && atSDKCallSite(frames[i-1], splitSite)
-		drop[i] = frames[i].sdk && calledByRunner && atSDKCallSite(frames[i], func(site adaptedCallSite) bool {
-			return site.split && (callsSplitFrame || !site.splitAboveSplit)
+		callsSplitFrame := i > 0 && split(i-1, func(adaptedCallSite) bool { return true })
+		drop[i] = calledByRunner && split(i, func(site adaptedCallSite) bool {
+			return callsSplitFrame || !site.splitAboveSplit
 		})
 	}
 	return drop
@@ -381,6 +391,17 @@ func TestCanonicalMiniStackDropsSDKSplitFrames(t *testing.T) {
 	seed := subtest + instrumentedSubtest + sdkFrame("instrumentTestingFuzzFunc.func1", "instrumentation_orchestrion.go:168") + tRunner
 	if !strings.Contains(canonicalMiniStack(seed), "instrumentation_orchestrion.go:430") {
 		t.Error("dropped an SDK frame that no runner calls")
+	}
+	// The retry runner calls a seed's instrumented function, which calls the
+	// seed's body itself, in the SDK and in Mini.
+	seedBody := "example.com/app.FuzzFailure.func1\n\t/work/app_test.go:30\nreflect.Value.call\n\t/goroot/src/reflect/value.go:586\nreflect.Value.Call\n\t/goroot/src/reflect/value.go:369\n"
+	retriedSeed := seedBody + sdkFrame("instrumentTestingFuzzFunc.func1.1", "instrumentation_orchestrion.go:166") + runSubtest +
+		sdkFrame("runRetryAttemptBody", "retry_attempt_runner.go:452") + sdkFrame("runFreshRetryAttemptOwner", "retry_attempt_runner.go:202") + goexit
+	miniRetriedSeed := seedBody + miniFrame("instrumentTestingFuzzFunc.func1.1", "instrumentation_orchestrion.go:166") +
+		miniFrame("instrumentTestingTFuncWithSourceOptions.func1.1", "instrumentation_orchestrion.go:283") +
+		miniFrame("runRetryAttemptBody", "retry_attempt_runner.go:494") + miniFrame("runFreshRetryAttemptOwner", "retry_attempt_runner.go:243") + goexit
+	if got, want := canonicalMiniStack(miniRetriedSeed), canonicalMiniStack(retriedSeed); got != want {
+		t.Errorf("dropped the SDK's frames of a seed that the retry runner runs:\n%s\n%s", got, want)
 	}
 }
 
