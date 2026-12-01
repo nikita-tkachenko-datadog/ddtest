@@ -2407,7 +2407,8 @@ of them without changing any event:
   makes Mini's function the last frame that testing looks at: in Go 1.27, 48
   nested helper calls. All the frames before it are helpers, so testing used to
   go past the marked function and report the line that logged; now it reports
-  `testing.go:752`, as Mini already did for any shallower stack. `go test`
+  Mini's call of the body in `testing.go`, as Mini already did for any
+  shallower stack. `go test`
   reports the test function's line there, so neither matched it. This holds
   only where no runner calls the test's body itself; see "Test bodies called
   by their runner".
