@@ -438,6 +438,7 @@ func instrumentTestingTFuncWithSourceOptions(
 				}
 				if execMeta.fuzzEvents != nil {
 					collectAndWriteLogs(currentT, test, nil)
+					tagMissingLineCoverage(test, execMeta.lineCoverageWindow)
 					if r != nil {
 						if nativeTerminal != nil {
 							currentT.Fail()

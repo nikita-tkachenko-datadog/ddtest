@@ -35,9 +35,9 @@ const (
 	// Slot 0 collects the work of no test; windows lease the others.
 	lineCoverageSlotCount = lineCoverageRowCount / lineCoverageLaneCount
 
-	// maxDetachAttempts bounds the retargets of a slot that goroutines keep
-	// taking while its window closes.
-	maxDetachAttempts = 100
+	// maxStackDepth is the number of frames that the stack check of a window
+	// that pauses reads. A deeper stack keeps the slot.
+	maxStackDepth = 64
 
 	// Parts of Shared: the lines a process ran outside the tests' own coverage.
 	sharedPartInit    = "init"
@@ -53,16 +53,23 @@ type (
 		sessionID uint64
 		packages  []lineCoveragePackage // read-only once started
 		files     []lineCoverageFile    // read-only once started
-		writer    *coverageWriter
+		// instrumentedFiles are the names, as the line table of the binary
+		// gives them, of the files with blocks; read-only once started.
+		instrumentedFiles map[string]struct{}
+		writer            *coverageWriter
 
-		mu       locking.Mutex
-		free     []uint32 // clean slots, reused last in, first out
-		dirty    []uint32 // slots that may still get stores of closed windows, oldest first
-		poisoned []uint32 // slots that goroutines kept taking; never reused
-		windows  [lineCoverageSlotCount]*LineCoverageWindow
-		late     []blockRef // blocks that dirty slots got after their windows closed
-		missed   int        // windows that ran without a slot for a while
-		stopped  bool
+		mu   locking.Mutex
+		free []uint32 // clean slots, reused last in, first out
+		// kept are the slots of closed windows that goroutines of their tests
+		// still carry, oldest first; see Close.
+		kept    []uint32
+		windows [lineCoverageSlotCount]*LineCoverageWindow
+		// unowned are blocks for the unowned part of Shared: those that kept
+		// slots got after their windows closed, and those of windows that send
+		// no record.
+		unowned []blockRef
+		missed  int // windows that ran without a slot for a while
+		stopped bool
 	}
 
 	// lineCoveragePackage is the counter array of one instrumented package.
@@ -222,14 +229,22 @@ func newLineCoverageCollector(sessionID uint64) *lineCoverageCollector {
 	if len(c.files) == 0 {
 		return nil
 	}
+	withBlocks := map[int32]bool{}
 	for _, p := range c.packages {
 		for i := range p.blocks {
 			b := &p.blocks[i]
+			withBlocks[b.file] = true
 			f := &c.files[b.file]
 			f.maxLine = max(f.maxLine, b.endLine)
 			for _, line := range b.lines {
 				f.maxLine = max(f.maxLine, line)
 			}
+		}
+	}
+	c.instrumentedFiles = map[string]struct{}{}
+	for name, file := range metaNames {
+		if withBlocks[file] {
+			c.instrumentedFiles[name] = struct{}{}
 		}
 	}
 	for file := range withTable {
@@ -398,6 +413,27 @@ func (w *LineCoverageWindow) attach() {
 	runtimeLineCoverageSetSlot(w.slot)
 }
 
+// RanWithoutSlot reports whether the window ran without a slot for a while,
+// because every slot was held when it opened or when its t.Parallel wait
+// ended. Its test execution then has no coverage record, and what it ran is in
+// the unowned part of Shared.
+func (w *LineCoverageWindow) RanWithoutSlot() bool {
+	return w != nil && w.missed
+}
+
+// LineCoverageTestsWithoutSlot returns the number of test executions whose
+// window ran without a slot for a while, and so have no coverage record. It is
+// 0 when line coverage is off.
+func LineCoverageTestsWithoutSlot() int {
+	c := lineCoverage.Load()
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.missed
+}
+
 // PauseLineCoverageWindow releases the slot of the calling goroutine's window
 // while its test waits in t.Parallel, so that waiting tests do not use up the
 // slots. It returns the function that takes a slot again when the wait ends.
@@ -426,19 +462,42 @@ func PauseLineCoverageWindow() (resume func()) {
 }
 
 // pause releases the window's slot. It keeps the slot, and returns false, when
-// other goroutines carry it.
+// other goroutines carry it, or when a function of an instrumented file is on
+// the calling goroutine's stack: a probe may keep the address of the row its
+// function started with until the function returns.
 func (w *LineCoverageWindow) pause() bool {
 	slot := w.slot
 	// Goroutines get a slot only from the goroutine that starts them, so no
 	// other goroutine takes it once the caller is its only carrier.
-	if w.closed || slot == 0 || runtimeLineCoverageSlot() != slot || runtimeLineCoverageSlotRefs(slot) != 1 {
+	if w.closed || slot == 0 || runtimeLineCoverageSlot() != slot || runtimeLineCoverageSlotRefs(slot) != 1 ||
+		w.collector.hasInstrumentedCaller() {
 		return false
 	}
 	runtimeLineCoverageSetSlot(0)
 	w.slot = 0
 	w.blocks = w.collector.collect(slot, true, w.blocks)
-	w.collector.release(slot, false, true)
+	w.collector.release(slot, false)
 	return true
+}
+
+// hasInstrumentedCaller reports whether a function of an instrumented file is
+// on the calling goroutine's stack, or the stack is too deep to tell.
+func (c *lineCoverageCollector) hasInstrumentedCaller() bool {
+	var pcs [maxStackDepth]uintptr
+	n := runtime.Callers(2, pcs[:])
+	if n == len(pcs) {
+		return true
+	}
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		if _, ok := c.instrumentedFiles[frame.File]; ok {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 func (w *LineCoverageWindow) resume() {
@@ -453,7 +512,14 @@ func (w *LineCoverageWindow) resume() {
 }
 
 // Close closes the window, and sends the coverage of the test execution with
-// the given suite and test IDs. Call it after the test's cleanups ran.
+// the given suite and test IDs. Call it after the test's cleanups ran. A window
+// that ran without a slot for a while sends no record; see RanWithoutSlot.
+//
+// Goroutines of the test that outlive it keep its slot, and what they run from
+// then on goes to no test. Moving them to slot 0 would not stop all their
+// stores into the slot's rows: a probe may keep the address of the row its
+// function started with until the function returns. So the slot is not reused
+// until none of them carries it.
 func (w *LineCoverageWindow) Close(suiteID, testID uint64) {
 	if w == nil || w.closed {
 		return
@@ -470,12 +536,17 @@ func (w *LineCoverageWindow) Close(suiteID, testID uint64) {
 		if runtimeLineCoverageSlot() == slot {
 			runtimeLineCoverageSetSlot(0)
 		}
-		dirty, detached := detachSlot(slot)
+		carried := runtimeLineCoverageSlotRefs(slot) > 0
 		w.blocks = c.collect(slot, true, w.blocks)
-		c.release(slot, dirty, detached)
+		c.release(slot, carried)
 	}
 	if w.missed {
-		// A partial record would claim the test does not need lines it ran.
+		// A partial record would claim the test does not need lines it ran. What
+		// the window got before it lost its slot goes to Shared, with the rest of
+		// its work.
+		c.mu.Lock()
+		c.unowned = append(c.unowned, w.blocks...)
+		c.mu.Unlock()
 		return
 	}
 	c.send(&ciTestCoverageData{
@@ -486,62 +557,53 @@ func (w *LineCoverageWindow) Close(suiteID, testID uint64) {
 	})
 }
 
-// detachSlot moves the goroutines that still carry slot to slot 0, so that
-// their later work goes to no test. dirty reports whether one of them may
-// still store into the slot's rows; detached is false when goroutines kept
-// taking the slot.
-func detachSlot(slot uint32) (dirty, detached bool) {
-	for attempt := 0; attempt < maxDetachAttempts; attempt++ {
-		if runtimeLineCoverageSlotRefs(slot) <= 0 {
-			return dirty, true
-		}
-		if attempt > 0 {
-			runtime.Gosched()
-		}
-		if _, running := runtimeLineCoverageRetarget(slot); running {
-			dirty = true
-		}
-	}
-	return dirty, runtimeLineCoverageSlotRefs(slot) <= 0
-}
-
-// lease takes a slot for w, or returns 0 when none is free.
+// lease takes a slot for w, or returns 0 when none is free: every slot is
+// leased by an open window or kept for goroutines of a closed one.
 func (c *lineCoverageCollector) lease(w *LineCoverageWindow) uint32 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var slot uint32
-	switch {
-	case c.stopped:
+	if c.stopped {
 		return 0
-	case len(c.free) > 0:
-		slot = c.free[len(c.free)-1]
-		c.free = c.free[:len(c.free)-1]
-	case len(c.dirty) > 0:
-		slot = c.dirty[0]
-		c.dirty = c.dirty[1:]
-		// What the slot got after its window closed belongs to no test.
-		c.late = c.collect(slot, true, c.late)
-	default:
+	}
+	c.releaseExited()
+	n := len(c.free)
+	if n == 0 {
 		c.missed++
 		return 0
 	}
+	slot := c.free[n-1]
+	c.free = c.free[:n-1]
 	c.windows[slot] = w
 	return slot
 }
 
-func (c *lineCoverageCollector) release(slot uint32, dirty, detached bool) {
+// release ends the lease of slot. It keeps the slot when goroutines carry it;
+// see Close.
+func (c *lineCoverageCollector) release(slot uint32, carried bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.windows[slot] = nil
-	switch {
-	case !detached:
-		log.Debug("civisibility.linecov: slot %d is still carried by goroutines; it will not be reused", slot)
-		c.poisoned = append(c.poisoned, slot)
-	case dirty:
-		c.dirty = append(c.dirty, slot)
-	default:
+	if carried {
+		c.kept = append(c.kept, slot)
+		return
+	}
+	c.free = append(c.free, slot)
+}
+
+// releaseExited frees the kept slots that no goroutine carries any more, after
+// collecting what they got since their windows closed. The caller holds the
+// mutex.
+func (c *lineCoverageCollector) releaseExited() {
+	kept := c.kept[:0]
+	for _, slot := range c.kept {
+		if runtimeLineCoverageSlotRefs(slot) > 0 {
+			kept = append(kept, slot)
+			continue
+		}
+		c.unowned = c.collect(slot, true, c.unowned)
 		c.free = append(c.free, slot)
 	}
+	c.kept = kept
 }
 
 // collect appends to dst the blocks stored in the rows of slot's lanes, once
@@ -752,18 +814,16 @@ func (c *lineCoverageCollector) stop() {
 	}
 
 	c.mu.Lock()
+	c.releaseExited()
 	unowned := c.collect(0, false, nil)
-	unowned = append(unowned, c.late...)
-	for _, slot := range c.dirty {
-		unowned = c.collect(slot, false, unowned)
-	}
-	for _, slot := range c.poisoned {
+	unowned = append(unowned, c.unowned...)
+	for _, slot := range c.kept {
 		unowned = c.collect(slot, false, unowned)
 	}
 	missed := c.missed
 	c.mu.Unlock()
 	if missed > 0 {
-		log.Warn("civisibility.linecov: %d test executions ran without a coverage slot, and have no coverage record", missed)
+		log.Warn("civisibility.linecov: %d test executions ran without a coverage slot: they have no coverage record, and the lines they ran are in the session's shared coverage", missed)
 	}
 
 	initBitmaps := map[int32][]byte{}

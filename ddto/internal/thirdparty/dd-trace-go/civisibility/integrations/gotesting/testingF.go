@@ -186,6 +186,7 @@ func (ddm *M) executeInternalFuzzTarget(info *testingFInfo) func(*testing.F) {
 				})
 			}
 			defer deleteTestMetadata(f)
+			tagMissingLineCoverage(test, execMeta.lineCoverageWindow)
 			if info.events != nil {
 				info.events.complete(pending, f.Failed(), f.Skipped(), time.Now())
 			} else {

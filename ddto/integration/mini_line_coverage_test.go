@@ -9,6 +9,11 @@ import (
 	"testing"
 )
 
+// leasableLineCoverageSlots is the number of coverage slots that tests lease:
+// all but slot 0, which collects the work of no test. linecov_test.go's
+// TestHold and its 126 subtests keep them all.
+const leasableLineCoverageSlots = 127
+
 // parallelSubtests is the number of parallel subtests in each of
 // linecov_test.go's TestParallelShared and TestParallelClosures.
 const parallelSubtests = 8
@@ -90,6 +95,15 @@ func FuzzLine(f *testing.F) {
 	f.Add(1)
 	f.Add(2)
 	f.Fuzz(func(t *testing.T, n int) { fixture.Seeded(n) })
+}
+
+// TestHold and each of its subtests leave a goroutine that blocks until the
+// process exits, and so keeps the test's coverage slot.
+func TestHold(t *testing.T) {
+	go func() { select {} }()
+	for i := range 126 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) { go func() { select {} }() })
+	}
 }
 
 // gate holds each parallel subtest of a group until every one of them runs,
@@ -236,6 +250,13 @@ func lineCoverageOwners(t *testing.T, c *miniWireCapture) (map[string][]string, 
 // what lineCoverageOwners reads from what the run sent.
 func runLineCoverage(t *testing.T, dir, driver, pattern string, flags ...string) (map[string][]string, map[string]int) {
 	t.Helper()
+	return lineCoverageOwners(t, runLineCoverageCapture(t, dir, driver, pattern, flags...))
+}
+
+// runLineCoverageCapture runs the fixture's tests as runLineCoverage does, and
+// returns what the run sent.
+func runLineCoverageCapture(t *testing.T, dir, driver, pattern string, flags ...string) *miniWireCapture {
+	t.Helper()
 	args := append([]string{"test", "--runtime=mini", "-count=1", "-v", "-run=" + pattern}, flags...)
 	got, exec := runParityCase(t, dir, driver, parityCase{
 		Args:   append(args, "."),
@@ -248,7 +269,7 @@ func runLineCoverage(t *testing.T, dir, driver, pattern string, flags ...string)
 	if !strings.Contains(exec.stderr, "line coverage installed=true") {
 		t.Fatalf("the build has no line coverage:\n%s", exec.stderr)
 	}
-	return lineCoverageOwners(t, &got.miniWireCapture)
+	return &got.miniWireCapture
 }
 
 // When the settings enable code coverage, each test execution reports the
@@ -306,5 +327,66 @@ func TestMiniLineCoverageParallelSubtests(t *testing.T) {
 		if records[name] != 1 {
 			t.Errorf("%s: %d coverage records, want 1", name, records[name])
 		}
+	}
+}
+
+// An execution that finds every coverage slot held runs without one: it has
+// no coverage record, its event says why, its lines go to the record that the
+// session shares, and the session counts it. The goroutines that TestHold and
+// its subtests leave keep every slot, so the fuzz target's root, its seeds and
+// the example, which run after the tests, find none.
+func TestMiniLineCoverageWithoutSlot(t *testing.T) {
+	dir, driver := prepareMiniFixture(t)
+	writeBuildFixture(t, dir, lineCoverageFixture)
+	prepareParityGit(t, dir)
+	capture := runLineCoverageCapture(t, dir, driver, "^(TestHold|ExampleShown|FuzzLine)$")
+	owners, records := lineCoverageOwners(t, capture)
+	withoutSlot := []string{"ExampleShown", "FuzzLine", "FuzzLine/seed#0", "FuzzLine/seed#1"}
+	for _, name := range withoutSlot {
+		if records[name] != 0 {
+			t.Errorf("%s: %d coverage records, want none", name, records[name])
+		}
+	}
+	held := 0
+	for name, n := range records {
+		if name == "TestHold" || strings.HasPrefix(name, "TestHold/") {
+			held += n
+		}
+	}
+	if held != leasableLineCoverageSlots {
+		t.Errorf("TestHold and its subtests: %d coverage records, want %d", held, leasableLineCoverageSlots)
+	}
+	if got, want := owners["shared:unowned"], []string{"Prepared", "Seeded", "Shown"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("functions in the unowned shared record: %v, want %v", got, want)
+	}
+	reasons := map[string]any{}
+	var sessionCount any
+	for _, e := range capture.events {
+		content, _ := e["content"].(map[string]any)
+		switch e["type"] {
+		case "test":
+			meta := content["meta"].(map[string]any)
+			reasons[meta["test.name"].(string)] = meta["test.code_coverage.missing_reason"]
+		case "test_session_end":
+			metrics, _ := content["metrics"].(map[string]any)
+			sessionCount = metrics["test.code_coverage.tests_without_slot"]
+		}
+	}
+	for _, name := range withoutSlot {
+		if _, ok := reasons[name]; !ok {
+			t.Errorf("%s: no test event", name)
+		}
+	}
+	for name, reason := range reasons {
+		var want any
+		if slices.Contains(withoutSlot, name) {
+			want = "no_slot"
+		}
+		if reason != want {
+			t.Errorf("%s: test.code_coverage.missing_reason %v, want %v", name, reason, want)
+		}
+	}
+	if sessionCount != float64(len(withoutSlot)) {
+		t.Errorf("session's test.code_coverage.tests_without_slot %v, want %d", sessionCount, len(withoutSlot))
 	}
 }

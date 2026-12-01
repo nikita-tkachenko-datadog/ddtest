@@ -3,6 +3,7 @@ package gotesting
 import (
 	"testing"
 
+	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/constants"
 	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/integrations"
 	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting/coverage"
 )
@@ -13,7 +14,17 @@ import (
 // body's cleanups and after the subtests end.
 func openLineCoverageWindow(tb testing.TB, suite integrations.TestSuite, test integrations.Test, execMeta *testExecutionMetadata) {
 	if window := openExecutionLineCoverageWindow(execMeta); window != nil {
+		execMeta.lineCoverageWindow = window
 		tb.Cleanup(func() { window.Close(suite.SuiteID(), test.TestID()) })
+	}
+}
+
+// tagMissingLineCoverage tags a test execution whose window ran without a line
+// coverage slot, and so sends no coverage record. Call it after the test
+// function returned, before the test closes.
+func tagMissingLineCoverage(test integrations.Test, window *coverage.LineCoverageWindow) {
+	if window.RanWithoutSlot() {
+		test.SetTag(constants.CodeCoverageMissingReasonTag, constants.CodeCoverageMissingReasonNoSlot)
 	}
 }
 

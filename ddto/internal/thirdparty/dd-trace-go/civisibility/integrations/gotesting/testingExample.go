@@ -145,6 +145,7 @@ func (ddm *M) executeInternalExample(info *testingExampleInfo) func() {
 			// The window ends with the body: goroutines the example left
 			// running go to no test from here.
 			window.Close(suite.SuiteID(), test.TestID())
+			tagMissingLineCoverage(test, window)
 			_ = writer.Close()
 			os.Stdout = stdout
 			capture := <-output

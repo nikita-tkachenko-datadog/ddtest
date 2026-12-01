@@ -34,6 +34,7 @@ func finalizeInstrumentedTestExecution(
 	logTestFinished(t, duration, terminal)
 
 	collectAndWriteLogs(t, test, attemptOutput)
+	tagMissingLineCoverage(test, execMeta.lineCoverageWindow)
 	if terminal != nil {
 		t.Fail()
 		execMeta.panicData = terminal

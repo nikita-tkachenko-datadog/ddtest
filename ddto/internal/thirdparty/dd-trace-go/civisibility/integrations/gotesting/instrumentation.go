@@ -19,6 +19,7 @@ import (
 
 	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/envconfig"
 	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/integrations"
+	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/integrations/gotesting/coverage"
 	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/civisibility/utils"
 	"github.com/DataDog/ddtest/ddto/internal/thirdparty/dd-trace-go/log"
 )
@@ -84,6 +85,7 @@ type (
 		isFreshRetryAttemptDescendant bool
 		suppressCoverageCollection    bool
 		suppressUserTestBody          bool
+		lineCoverageWindow            *coverage.LineCoverageWindow // nil when the execution collects no line coverage
 		retryAttemptFinalizer         func(retryAttemptResult)
 		deferredRetryEvent            *deferredProcessRetryEvent
 		fuzzEvents                    *fuzzEventQueue

@@ -770,6 +770,17 @@ each seed opens its own window when the fuzz function runs for it. Retries and
 executions whose coverage is suppressed get no window. Lines that run outside
 any window go to a record that the session shares, and so do the later lines
 of goroutines that outlive their test's window and the lines of package
-initializers, which also go to each test that runs code of their file. 127 executions can hold a slot at a time;
-one that finds none has no record, and Mini warns once at exit with their
-count.
+initializers, which also go to each test that runs code of their file. There
+are 127 slots. A goroutine that outlives its test keeps the test's slot until
+it exits, so that its later stores reach no other test, and a test that waits
+in `t.Parallel` keeps its slot when other goroutines carry it or a function
+with probes is on its stack. An execution that finds no free slot, when its
+window opens or its `t.Parallel` wait ends, has no record: its lines go to the
+shared record, its test event has `test.code_coverage.missing_reason`
+`no_slot`, the session's `test.code_coverage.tests_without_slot` counts it,
+and Mini warns once at exit with their count.
+
+**Limits.** A request handler of an in-process HTTP server runs on a
+goroutine of the server, so its lines go to the test that started the server,
+not to the test that sent the request, and to the shared record when
+`TestMain` or a package initializer started it.

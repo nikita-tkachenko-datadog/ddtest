@@ -490,14 +490,55 @@ Changes to the port's other files:
   which the CLI reads before it builds. The CLI asks in every run that starts
   the worker, so a run whose results all come from Go's test cache sends that
   request, one per test process client, where upstream's CLI sent none.
+- `test_execution_finalizer.go`, `instrumentation_orchestrion.go`,
+  `testingF.go` and `testingExample.go` tag an execution whose window ran
+  without a slot, and `testing.go` gives the session their number.
+  `instrumentation.go` keeps the window in the execution's metadata, and
+  `civisibility/constants/tags.go` adds the names of the tags.
+
+A probe reads the row of its goroutine's slot once, at the top of its
+function, and stores through that address until the function returns, so a
+goroutine moved to another slot could still store into its old one. The
+collector therefore moves no goroutine between slots. When a test's window
+closes while goroutines that the test started still carry its slot, such as a
+worker blocked on a channel, the slot is kept until the last of them exits,
+and what they run meanwhile goes to the unowned part of `Shared`. A test that
+waits in `t.Parallel` keeps its slot when other goroutines carry it, when a
+function of an instrumented file is on its stack, or when its stack is deeper
+than 64 frames. When every slot is leased or kept, an execution runs without
+one from when its window opens or its `t.Parallel` wait ends: it sends no
+record, what it ran goes to the unowned part of `Shared`, its event gets
+`test.code_coverage.missing_reason` `no_slot`, and the session's
+`test.code_coverage.tests_without_slot` counts such executions.
+
+dd-trace-go's own per-test line coverage also credits the handler of a
+request to an in-process HTTP server to the test that sent the request: its
+net/http client reports each request under the span ID that it injects, and
+`httptrace.StartRequestSpan` moves the handler's goroutine into the slot of
+the sending test while the request span is open. ddto weaves no net/http
+integration, so the port leaves that out. A handler runs on a goroutine of
+the server, which carries the slot of whatever started the server: its lines
+go to the parent test whose subtests send the requests, or to `Shared` when
+`TestMain` or a package initializer started the server, as when a test file's
+`init` starts a server for its example tests. A test that starts its own
+server gets its handlers' lines. Doing the same in ddto would take an edit of
+net/http that matches a server connection to the client request on it by
+their address pair, with no header added, and a guard that keeps a closing or
+pausing window from taking new handlers: about 400 to 500 lines, for HTTP/1.1
+only, since HTTP/2 carries concurrent requests on one connection.
 
 Checks: the collector's unit tests in `line_coverage_test.go`, among them
 `TestLineCoverageWindowRecord`, `TestLineCoverageSubtestWindows`,
 `TestLineCoverageLanes`, `TestLineCoveragePauseResume` and
-`TestLineCoverageLineTable`; `TestRunAnswersSettingsBeforeProceeding` for the
-worker, and `TestGitWorkerCodeCoverage` for the CLI; `TestMiniLineCoverage`
-for the records of tests, subtests, parallel tests, examples, fuzz roots and
-seeds.
+`TestLineCoverageLineTable`, and for kept slots and executions without one
+`TestLineCoverageKeptSlot`, `TestLineCoverageNoFreeSlot`,
+`TestLineCoverageResumeWithoutSlot` and
+`TestLineCoveragePauseInstrumentedCaller`;
+`TestRunAnswersSettingsBeforeProceeding` for the worker, and
+`TestGitWorkerCodeCoverage` for the CLI; `TestMiniLineCoverage` for the
+records of tests, subtests, parallel tests, examples, fuzz roots and seeds,
+and `TestMiniLineCoverageWithoutSlot` for the tags of an example, a fuzz root
+and its seeds that find every slot kept.
 
 ## Coverage module identity
 

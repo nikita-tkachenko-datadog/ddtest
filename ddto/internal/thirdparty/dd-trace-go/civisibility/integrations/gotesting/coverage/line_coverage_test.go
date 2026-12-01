@@ -13,7 +13,9 @@ import (
 	"math"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
+	"strconv"
 	"testing"
 
 	assert "github.com/DataDog/ddtest/ddto/internal/testassert"
@@ -170,15 +172,13 @@ type fakeLinePackage struct {
 }
 
 // fakeRuntime stands in for the runtime accessors, for a single goroutine
-// and a number of other goroutines per slot that retarget moves.
+// and a number of other goroutines per slot.
 type fakeRuntime struct {
 	packages []fakeLinePackage
 	slot     uint32
 	lane     uint32 // of the single goroutine
 	refs     [lineCoverageSlotCount]int32
 	others   map[uint32]int32
-	running  bool // retarget reports a running goroutine
-	sticky   bool // retarget moves nothing
 	// lines is the line table of the binary; without it, the runtime has no
 	// line table accessor.
 	lines []fakeLine
@@ -223,8 +223,8 @@ func installFakeRuntime(t *testing.T, rt *fakeRuntime) {
 	if rt.others == nil {
 		rt.others = map[uint32]int32{}
 	}
-	savedSlot, savedSetSlot, savedRefs, savedRetarget, savedPackage := runtimeLineCoverageSlot,
-		runtimeLineCoverageSetSlot, runtimeLineCoverageSlotRefs, runtimeLineCoverageRetarget, runtimeLineCoveragePackage
+	savedSlot, savedSetSlot, savedRefs, savedPackage := runtimeLineCoverageSlot,
+		runtimeLineCoverageSetSlot, runtimeLineCoverageSlotRefs, runtimeLineCoveragePackage
 	savedLines := runtimeLineCoverageLines
 	runtimeLineCoverageLines = nil
 	if rt.lines != nil {
@@ -249,15 +249,6 @@ func installFakeRuntime(t *testing.T, rt *fakeRuntime) {
 		return old
 	}
 	runtimeLineCoverageSlotRefs = func(slot uint32) int32 { return rt.refs[slot] }
-	runtimeLineCoverageRetarget = func(from uint32) (int, bool) {
-		if rt.sticky {
-			return 0, rt.running
-		}
-		moved := rt.others[from]
-		rt.refs[from] -= moved
-		delete(rt.others, from)
-		return int(moved), rt.running
-	}
 	runtimeLineCoveragePackage = func(i int) (*byte, int, int, string, string, bool) {
 		if i >= len(rt.packages) {
 			return nil, 0, 0, "", "", false
@@ -271,7 +262,7 @@ func installFakeRuntime(t *testing.T, rt *fakeRuntime) {
 	}
 	t.Cleanup(func() {
 		runtimeLineCoverageSlot, runtimeLineCoverageSetSlot, runtimeLineCoverageSlotRefs,
-			runtimeLineCoverageRetarget, runtimeLineCoveragePackage = savedSlot, savedSetSlot, savedRefs, savedRetarget, savedPackage
+			runtimeLineCoveragePackage = savedSlot, savedSetSlot, savedRefs, savedPackage
 		runtimeLineCoverageLines = savedLines
 		lineCoverage.Store(nil)
 	})
@@ -584,47 +575,60 @@ func TestLineCoverageSubtestWindows(t *testing.T) {
 	assert.Equal(t, map[string][]int32{"a.go": {1, 3}}, recordLines(t, records[1]))
 }
 
-func TestLineCoverageDetach(t *testing.T) {
+// TestLineCoverageKeptSlot checks that the slot of a window whose goroutines
+// outlive it is not reused while they carry it, and that what they run after
+// the window closed goes to no test.
+func TestLineCoverageKeptSlot(t *testing.T) {
 	workspace := setTestWorkspace(t)
 	file := filepath.Join(workspace, "a.go")
 	rt := &fakeRuntime{packages: []fakeLinePackage{
-		newFakeLinePackage("example/a", []string{file}, []testBlock{{0, 1, 1, false}, {0, 2, 2, false}}, false),
+		newFakeLinePackage("example/a", []string{file}, []testBlock{{0, 1, 1, false}, {0, 2, 2, false}, {0, 3, 3, false}}, false),
 	}}
 	c, sent := startTestCollector(t, rt)
 
-	// A goroutine that outlives its test, and runs when the window closes.
 	w := OpenLineCoverageWindow()
 	rt.startGoroutine()
-	rt.running = true
 	rt.probe(0, 0)
 	w.Close(1, 1)
-	assert.Empty(t, rt.others)
-	assert.Equal(t, []uint32{1}, c.dirty)
+	assert.Equal(t, []uint32{1}, c.kept)
+	equalNumbers(t, 1, rt.others[1], "the goroutine keeps the slot")
+	assert.NotContains(t, c.free, uint32(1))
 
-	// The next window takes a clean slot; the dirty one is reused last.
-	w = OpenLineCoverageWindow()
-	equalNumbers(t, 2, rt.slot)
-	w.Close(1, 2)
-
-	// A late store of the goroutine of the first window goes to no test.
+	// A store of the goroutine after the window closed.
 	rt.packages[0].store(1, 5, 1)
 
-	// Goroutines that keep taking a slot poison it.
-	rt.running = false
-	rt.sticky = true
+	// The next window takes another slot.
+	w = OpenLineCoverageWindow()
+	equalNumbers(t, 2, rt.slot)
+	rt.probe(0, 2)
+	w.Close(1, 2)
+
+	// Once the goroutine exits, its slot is free again, without its stores.
+	rt.refs[1]--
+	delete(rt.others, 1)
+	w = OpenLineCoverageWindow()
+	equalNumbers(t, 1, rt.slot)
+	assert.Empty(t, c.kept)
+	rt.probe(0, 0)
+	w.Close(1, 3)
+
+	// A goroutine that runs until the process stops.
 	w = OpenLineCoverageWindow()
 	slot := rt.slot
 	rt.startGoroutine()
-	w.Close(1, 3)
-	assert.Equal(t, []uint32{slot}, c.poisoned)
-	assert.NotContains(t, c.free, slot)
+	w.Close(1, 4)
+	rt.packages[0].store(slot, 0, 2)
+	assert.Equal(t, []uint32{slot}, c.kept)
 
 	c.stop()
 	records := (*sent)[0]
-	require.Len(t, records, 4)
+	require.Len(t, records, 5)
 	assert.Equal(t, map[string][]int32{"a.go": {1}}, recordLines(t, records[0]))
-	assert.Equal(t, "unowned", records[3]["shared"])
-	assert.Equal(t, map[string][]int32{"a.go": {2}}, recordLines(t, records[3]))
+	assert.Equal(t, map[string][]int32{"a.go": {3}}, recordLines(t, records[1]))
+	assert.Equal(t, map[string][]int32{"a.go": {1}}, recordLines(t, records[2]))
+	assert.Empty(t, recordLines(t, records[3]))
+	assert.Equal(t, "unowned", records[4]["shared"])
+	assert.Equal(t, map[string][]int32{"a.go": {2, 3}}, recordLines(t, records[4]))
 }
 
 // TestLineCoverageWideCounters checks the uint32 counters of builds with the
@@ -699,42 +703,162 @@ func TestLineCoverageLanes(t *testing.T) {
 	}
 }
 
-func TestLineCoverageDirtySlotReuse(t *testing.T) {
+// TestLineCoverageNoFreeSlot checks that a window that finds every slot held
+// runs without one, sends no record and is counted, that what it ran goes to
+// Shared, and that a kept slot is reused only once its goroutines exit.
+func TestLineCoverageNoFreeSlot(t *testing.T) {
 	workspace := setTestWorkspace(t)
 	file := filepath.Join(workspace, "a.go")
 	rt := &fakeRuntime{packages: []fakeLinePackage{
-		newFakeLinePackage("example/a", []string{file}, []testBlock{{0, 1, 1, false}, {0, 2, 2, false}}, false),
+		newFakeLinePackage("example/a", []string{file}, []testBlock{{0, 1, 1, false}, {0, 2, 2, false}, {0, 3, 3, false}}, false),
 	}}
 	c, sent := startTestCollector(t, rt)
-	c.free = c.free[len(c.free)-1:] // only slot 1 is clean
+	c.free = c.free[len(c.free)-1:] // only slot 1 is free
 
+	// A test whose goroutine outlives it keeps slot 1.
 	w := OpenLineCoverageWindow()
 	rt.startGoroutine()
-	rt.running = true
-	w.Close(1, 1)
-	rt.packages[0].store(1, 3, 1) // late store
-
-	// With no clean slot left, the dirty one is reused, after its late stores
-	// went to no test.
-	rt.running = false
-	w = OpenLineCoverageWindow()
-	equalNumbers(t, 1, rt.slot)
 	rt.probe(0, 0)
-	w.Close(1, 2)
+	w.Close(1, 1)
+	rt.packages[0].store(1, 3, 1) // a store of the goroutine after the window closed
 
-	// With no slot at all, a window sends no record.
-	c.dirty, c.free = nil, nil
 	w = OpenLineCoverageWindow()
 	equalNumbers(t, 0, rt.slot)
+	assert.True(t, w.RanWithoutSlot())
+	assert.Equal(t, 1, LineCoverageTestsWithoutSlot())
+	assert.Equal(t, []uint32{1}, c.kept)
+	equalNumbers(t, 1, rt.others[1], "the goroutine keeps its slot")
+	rt.probe(0, 2)
+	w.Close(1, 2)
+
+	// Once the goroutine exits, its slot is free again.
+	rt.refs[1]--
+	delete(rt.others, 1)
+	w = OpenLineCoverageWindow()
+	equalNumbers(t, 1, rt.slot)
+	assert.False(t, w.RanWithoutSlot())
 	rt.probe(0, 0)
 	w.Close(1, 3)
-	assert.Equal(t, 1, c.missed)
+	assert.Equal(t, 1, LineCoverageTestsWithoutSlot())
 
 	c.stop()
 	records := (*sent)[0]
-	require.Len(t, records, 3)
+	require.Len(t, records, 3, "no record for the window without a slot")
+	equalNumbers(t, 1, records[0]["span_id"])
+	assert.Equal(t, map[string][]int32{"a.go": {1}}, recordLines(t, records[0]))
+	equalNumbers(t, 3, records[1]["span_id"])
 	assert.Equal(t, map[string][]int32{"a.go": {1}}, recordLines(t, records[1]))
-	assert.Equal(t, map[string][]int32{"a.go": {1, 2}}, recordLines(t, records[2]))
+	assert.Equal(t, "unowned", records[2]["shared"])
+	assert.Equal(t, map[string][]int32{"a.go": {2, 3}}, recordLines(t, records[2]))
+}
+
+// TestLineCoverageResumeWithoutSlot checks that a window that finds every
+// slot held when its t.Parallel wait ends sends no record, and that what it ran
+// before the wait goes to Shared too.
+func TestLineCoverageResumeWithoutSlot(t *testing.T) {
+	workspace := setTestWorkspace(t)
+	file := filepath.Join(workspace, "a.go")
+	rt := &fakeRuntime{packages: []fakeLinePackage{
+		newFakeLinePackage("example/a", []string{file}, []testBlock{{0, 1, 1, false}, {0, 2, 2, false}, {0, 3, 3, false}}, false),
+	}}
+	c, sent := startTestCollector(t, rt)
+	c.free = c.free[len(c.free)-1:] // only slot 1 is free
+
+	w := OpenLineCoverageWindow()
+	rt.probe(0, 0)
+	resume := PauseLineCoverageWindow()
+	equalNumbers(t, 0, rt.slot)
+
+	// Another test takes the slot while the first one waits.
+	other := OpenLineCoverageWindow()
+	equalNumbers(t, 1, rt.slot)
+	rt.probe(0, 1)
+
+	resume()
+	equalNumbers(t, 0, rt.slot)
+	assert.True(t, w.RanWithoutSlot())
+	assert.False(t, other.RanWithoutSlot())
+	rt.probe(0, 2)
+	w.Close(1, 1)
+	other.Close(1, 2)
+	assert.Equal(t, 1, LineCoverageTestsWithoutSlot())
+
+	c.stop()
+	records := (*sent)[0]
+	require.Len(t, records, 2, "no record for the window that resumed without a slot")
+	equalNumbers(t, 2, records[0]["span_id"])
+	assert.Equal(t, map[string][]int32{"a.go": {2}}, recordLines(t, records[0]))
+	assert.Equal(t, "unowned", records[1]["shared"])
+	assert.Equal(t, map[string][]int32{"a.go": {1, 3}}, recordLines(t, records[1]))
+}
+
+// TestLineCoveragePauseInstrumentedCaller checks that a window keeps its slot
+// through a t.Parallel wait when a function of an instrumented file is on the
+// stack, or when the stack is too deep to read.
+func TestLineCoveragePauseInstrumentedCaller(t *testing.T) {
+	_, self, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	workspace := setTestWorkspace(t)
+	file := filepath.Join(workspace, "a.go")
+
+	t.Run("instrumented caller", func(t *testing.T) {
+		rt := &fakeRuntime{packages: []fakeLinePackage{
+			newFakeLinePackage("example/a", []string{self}, []testBlock{{0, 1, 1, false}}, false),
+		}}
+		c, _ := startTestCollector(t, rt)
+		w := OpenLineCoverageWindow()
+		resume := PauseLineCoverageWindow()
+		equalNumbers(t, 1, rt.slot, "this file is instrumented, and on the stack")
+		assert.NotContains(t, c.free, uint32(1))
+		resume()
+		equalNumbers(t, 1, rt.slot)
+		w.Close(1, 1)
+		c.stop()
+	})
+
+	t.Run("deep stack", func(t *testing.T) {
+		rt := &fakeRuntime{packages: []fakeLinePackage{
+			newFakeLinePackage("example/a", []string{file}, []testBlock{{0, 1, 1, false}}, false),
+		}}
+		c, _ := startTestCollector(t, rt)
+		w := OpenLineCoverageWindow()
+		resume := pauseAtDepth(maxStackDepth)
+		equalNumbers(t, 1, rt.slot, "the stack is too deep to read")
+		resume()
+		w.Close(1, 1)
+
+		w = OpenLineCoverageWindow()
+		resume = pauseAtDepth(1)
+		equalNumbers(t, 0, rt.slot)
+		assert.Contains(t, c.free, uint32(1))
+		resume()
+		w.Close(1, 2)
+		c.stop()
+	})
+}
+
+// pauseAtDepth pauses the window of the calling goroutine with depth more
+// frames on the stack.
+func pauseAtDepth(depth int) func() {
+	if depth > 0 {
+		return pauseAtDepth(depth - 1)
+	}
+	return PauseLineCoverageWindow()
+}
+
+// BenchmarkLineCoverageInstrumentedCaller measures the stack check of a window
+// that pauses in t.Parallel, with 500 instrumented files.
+func BenchmarkLineCoverageInstrumentedCaller(b *testing.B) {
+	c := &lineCoverageCollector{instrumentedFiles: map[string]struct{}{}}
+	for i := range 500 {
+		c.instrumentedFiles["/repo/pkg/file"+strconv.Itoa(i)+".go"] = struct{}{}
+	}
+	b.ResetTimer()
+	for range b.N {
+		if c.hasInstrumentedCaller() {
+			b.Fatal("no instrumented file is on the stack")
+		}
+	}
 }
 
 func TestLineCoveragePauseResume(t *testing.T) {
@@ -804,7 +928,7 @@ func TestLineCoverageUnalignedCounters(t *testing.T) {
 
 func TestLineCoverageOff(t *testing.T) {
 	installFakeRuntime(t, &fakeRuntime{})
-	runtimeLineCoverageRetarget = nil
+	runtimeLineCoverageSlotRefs = nil
 	assert.False(t, StartLineCoverage(1))
 	assert.Nil(t, OpenLineCoverageWindow())
 	PauseLineCoverageWindow()()

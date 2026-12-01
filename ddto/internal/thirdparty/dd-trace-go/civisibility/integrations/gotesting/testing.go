@@ -455,6 +455,9 @@ func instrumentTestingMWithOptions(m *testing.M, wrapperOpts additionalFeatureWr
 		releaseHookEpoch()
 		log.Debug("instrumentTestingM: finished with exit code: %d", exitCode)
 		closeOptions := testingMSessionCloseOptions(claim)
+		if lineCoverageStarted {
+			session.SetTag(constants.CodeCoverageTestsWithoutSlotTag, coverage.LineCoverageTestsWithoutSlot())
+		}
 		// Check for code coverage if enabled.
 		if testing.CoverMode() != "" {
 			isolatedCoverageMerged, err := coverage.FinalizeProcessCoverageProfiles()
