@@ -958,7 +958,7 @@ func prepare(ctx context.Context, dir string, opts options, runtime Runtime, pro
 			plan.Warnings = append(plan.Warnings, "line coverage: "+refusal+"; tests report no per-test lines")
 		}
 	}
-	plan.coverOverlay = needsCoverOverlay(dir, opts, packages, rewrittenPackages)
+	plan.coverOverlay = needsCoverOverlay(dir, opts, packages, rewrittenPackages, plan.lineCoverage)
 	plan.File = filepath.Join(temp, "overlay.json")
 	plan.InstrumentedFiles = len(rewritten.Files)
 	writePhase := debug.start("write overlay")

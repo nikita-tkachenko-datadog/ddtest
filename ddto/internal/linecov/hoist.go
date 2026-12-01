@@ -2,12 +2,24 @@ package linecov
 
 import (
 	"go/ast"
+	goversion "go/version"
 	"strconv"
 )
 
 // rowPointerVar is the variable that holds the row of the calling goroutine in
 // a function body whose probes store through it.
 const rowPointerVar = "__ddcov_p"
+
+// rowPointerLanguage is the first language version with the conversion of a
+// slice to an array pointer, which declares the row pointer.
+const rowPointerLanguage = "go1.17"
+
+// LanguageAllowsRowPointer reports whether a compile at language version lang,
+// the value of its -lang flag, can hoist row reads. A compile without -lang,
+// given as "", has the toolchain's version.
+func LanguageAllowsRowPointer(lang string) bool {
+	return lang == "" || goversion.Compare(lang, rowPointerLanguage) >= 0
+}
 
 // rowPointer is the row pointer of a function body being visited: the queued
 // edit that declares it at the top of the body, and the number of probes that

@@ -832,6 +832,13 @@ const C = 1
 // package that declares the functions the line coverage runtime patch adds.
 func checkWithRuntimeStub(t *testing.T, files ...string) error {
 	t.Helper()
+	return checkWithRuntimeStubAt(t, "", files...)
+}
+
+// checkWithRuntimeStubAt is checkWithRuntimeStub at language version
+// goVersion, or the toolchain's when it is "".
+func checkWithRuntimeStubAt(t *testing.T, goVersion string, files ...string) error {
+	t.Helper()
 	const runtimeStub = `package runtime
 
 import "unsafe"
@@ -853,7 +860,7 @@ func DDCoverageAddMeta(p unsafe.Pointer, dlen uint32, hash [16]byte, pkgpath str
 		require.NoError(t, err)
 		parsed = append(parsed, file)
 	}
-	conf := types.Config{Importer: importerFunc(func(path string) (*types.Package, error) {
+	conf := types.Config{GoVersion: goVersion, Importer: importerFunc(func(path string) (*types.Package, error) {
 		if path == "runtime" {
 			return stub, nil
 		}

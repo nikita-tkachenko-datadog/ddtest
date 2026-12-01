@@ -564,7 +564,8 @@ func (p *PackageInstrumenter) WriteDeclarations(outPath string) error {
 	funcs := "nil"
 	if p.lineTable == nil && !p.lineTableFromLinker {
 		funcs = funcsVar
-		fmt.Fprintf(&out, "var %s = []any{", funcsVar)
+		// interface{} rather than any, which needs go1.18.
+		fmt.Fprintf(&out, "var %s = []interface{}{", funcsVar)
 		for i, ref := range p.funcRefs {
 			if i%8 == 0 {
 				out.WriteString("\n\t")

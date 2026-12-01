@@ -141,10 +141,15 @@ func toolCommand(executable, wrapper, overlay, mode string) (string, error) {
 }
 
 // Match only the packages whose regular sources changed. Test files are not
-// covered. Without -coverpkg, Go covers the requested test packages only.
-func needsCoverOverlay(dir string, opts options, targets, rewritten []goPackage) bool {
+// covered. Without -coverpkg, Go covers the requested test packages only. With
+// line coverage, each package of the repository that cover can instrument has
+// a marker in the overlay.
+func needsCoverOverlay(dir string, opts options, targets, rewritten []goPackage, lineCoverage bool) bool {
 	if !opts.coverage {
 		return false
+	}
+	if lineCoverage {
+		return true
 	}
 	for i := range rewritten {
 		p := &rewritten[i]

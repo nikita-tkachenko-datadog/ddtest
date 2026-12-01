@@ -124,7 +124,11 @@ func NeedsPlan(mode string, args []string, importPath string) bool {
 			return true
 		}
 		// Cover opens logical paths; ddto translates the standard-library
-		// packages whose overlay it rewrites.
+		// packages whose overlay it rewrites, and with line coverage the
+		// marker that the overlay adds to each package of the repository.
+		if strings.Contains(mode, "linecov") {
+			return true
+		}
 		pkg, _, _ := strings.Cut(importPath, " [")
 		return pkg == "testing" || pkg == "os/signal"
 	}

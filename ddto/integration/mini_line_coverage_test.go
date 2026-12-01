@@ -2,11 +2,15 @@ package integration
 
 import (
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/DataDog/ddtest/ddto/internal/toolwrap"
 )
 
 // leasableLineCoverageSlots is the number of coverage slots that tests lease:
@@ -302,6 +306,21 @@ func TestMiniLineCoverage(t *testing.T) {
 	want = map[string][]string{"FuzzLine": {"Prepared"}, "FuzzLine/seed#1": {"Seeded"}}
 	if got := run("^FuzzLine$/^seed#1$"); !reflect.DeepEqual(got, want) {
 		t.Errorf("with one seed selected:\n got %v\nwant %v", got, want)
+	}
+	// With go test's own coverage, cover reads through the overlay the marker
+	// that ddto adds to each package, and the profile names the fixture's
+	// files only.
+	profile := filepath.Join(t.TempDir(), "cover.out")
+	want = map[string][]string{"TestLineTop": {"Top"}, "TestLineTop/sub": {"Sub"}, "TestLinePar": {"Par"}}
+	if got, _ := runLineCoverage(t, dir, driver, "^TestLine", "-covermode=atomic", "-coverpkg=./...", "-coverprofile="+profile); !reflect.DeepEqual(got, want) {
+		t.Errorf("with go test's coverage:\n got %v\nwant %v", got, want)
+	}
+	data, err := os.ReadFile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "/linecov.go:") || strings.Contains(string(data), toolwrap.LineCoverageMarker) {
+		t.Errorf("go test's coverage profile:\n%s", data)
 	}
 }
 

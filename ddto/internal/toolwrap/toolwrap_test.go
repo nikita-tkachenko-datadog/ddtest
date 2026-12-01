@@ -112,7 +112,8 @@ func TestNeedsPlanForSingleflight(t *testing.T) {
 
 // The linecov mode needs the plan for every link, and for the compiles of the
 // packages that carry a line coverage marker, or whose arguments are in a
-// response file.
+// response file. With go test's coverage, it needs it for every run of cover,
+// which reads the markers through the overlay.
 func TestNeedsPlanForLineCoverage(t *testing.T) {
 	for _, tc := range []struct {
 		mode string
@@ -129,6 +130,10 @@ func TestNeedsPlanForLineCoverage(t *testing.T) {
 		{"cover", []string{"/go/pkg/tool/compile", "-p", "x", "/tmp/m/" + toolwrap.LineCoverageMarker + ".go"}, false},
 		{"cover", []string{"/go/pkg/tool/link", "-o", "x.test", "x.a"}, false},
 		{"linecov", []string{"/go/pkg/tool/asm", "-p", "x", "/tmp/m/" + toolwrap.LineCoverageMarker + ".go"}, false},
+		{"cover-linecov", []string{"/go/pkg/tool/cover", "-pkgcfg", "/w/b001/pkgcfg.txt", "-mode", "set", "/repo/x/a.go", "/repo/x/" + toolwrap.LineCoverageMarker + ".go"}, true},
+		{"cover-linecov", []string{"/go/pkg/tool/cover", "-V=full"}, true},
+		{"cover", []string{"/go/pkg/tool/cover", "-pkgcfg", "/w/b001/pkgcfg.txt", "-mode", "set", "/repo/x/a.go"}, false},
+		{"linecov", []string{"/go/pkg/tool/cover", "-pkgcfg", "/w/b001/pkgcfg.txt", "-mode", "set", "/repo/x/a.go"}, false},
 	} {
 		if got := toolwrap.NeedsPlan(tc.mode, tc.args, "example.com/x"); got != tc.want {
 			t.Errorf("NeedsPlan(%q, %q) = %t, want %t", tc.mode, tc.args, got, tc.want)

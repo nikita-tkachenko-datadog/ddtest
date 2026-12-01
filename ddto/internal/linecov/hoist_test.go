@@ -83,14 +83,20 @@ func instrumentHoisted(t *testing.T, dir string, source string, hoist bool, atom
 
 // TestHoistRowPointer checks that each function body with probes declares its
 // row pointer first, that every probe stores through the row pointer of its own
-// body, that the blocks do not change, and that the output type-checks.
+// body, that the blocks do not change, and that the output type-checks from
+// go1.17, the first language version that has the row pointer's conversion.
+// Without the row pointer, the output and the declarations type-check at
+// go1.15.
 func TestHoistRowPointer(t *testing.T) {
+	for lang, want := range map[string]bool{"": true, "go1.17": true, "go1.27": true, "go1.16": false, "go1.15": false} {
+		assert.Equal(t, want, LanguageAllowsRowPointer(lang), "language %q", lang)
+	}
 	for counterType, atomicCounters := range map[string]bool{"byte": false, "uint32": true} {
 		t.Run(counterType, func(t *testing.T) {
 			for name, source := range map[string]string{"hoist": hoistSource, "lines": linesSource} {
 				t.Run(name, func(t *testing.T) {
 					dir := t.TempDir()
-					plain, _, _ := instrumentHoisted(t, dir, source, false, atomicCounters)
+					plain, _, plainContent := instrumentHoisted(t, dir, source, false, atomicCounters)
 					p, _, content := instrumentHoisted(t, dir, source, true, atomicCounters)
 					if testing.Verbose() {
 						t.Log(string(content))
@@ -139,6 +145,16 @@ func TestHoistRowPointer(t *testing.T) {
 					declarations := filepath.Join(dir, "decls.go")
 					require.NoError(t, os.WriteFile(declarations, []byte("package p\n\nconst __ddcov_N = 64\n\nconst __ddcov_M = 1024*__ddcov_N - 1\n\nvar __ddcov_X [__ddcov_M + 1]"+counterType+"\n"), 0o644))
 					assert.NoError(t, checkWithRuntimeStub(t, instrumented, declarations), string(content))
+					assert.ErrorContains(t, checkWithRuntimeStubAt(t, "go1.16", instrumented, declarations), "requires go1.17")
+
+					dir = t.TempDir()
+					instrumented = filepath.Join(dir, "p.go")
+					require.NoError(t, os.WriteFile(instrumented, plainContent, 0o644))
+					declarations = filepath.Join(dir, "decls.go")
+					require.NoError(t, plain.WriteDeclarations(declarations))
+					generated, err := os.ReadFile(declarations)
+					require.NoError(t, err)
+					assert.NoError(t, checkWithRuntimeStubAt(t, "go1.15", instrumented, declarations), string(plainContent)+string(generated))
 				})
 			}
 		})

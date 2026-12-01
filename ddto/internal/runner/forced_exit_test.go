@@ -98,7 +98,7 @@ func TestSignalHookNeedsCoverOverlay(t *testing.T) {
 		patterns []string
 		want     bool
 	}{{[]string{"os/signal"}, true}, {[]string{"std"}, true}, {[]string{"all"}, true}, {[]string{"./..."}, false}, {nil, false}} {
-		if got := needsCoverOverlay("/client", options{coverage: true, coverPatterns: tc.patterns}, nil, []goPackage{signal}); got != tc.want {
+		if got := needsCoverOverlay("/client", options{coverage: true, coverPatterns: tc.patterns}, nil, []goPackage{signal}, false); got != tc.want {
 			t.Errorf("%v: %t, want %t", tc.patterns, got, tc.want)
 		}
 	}

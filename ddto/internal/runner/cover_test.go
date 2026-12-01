@@ -43,10 +43,31 @@ func TestCoverageSelection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := needsCoverOverlay(root, opts, []goPackage{client}, tc.changed); got != tc.want {
+			if got := needsCoverOverlay(root, opts, []goPackage{client}, tc.changed, false); got != tc.want {
 				t.Fatalf("activation=%v, want %v", got, tc.want)
 			}
 		})
+	}
+	// Line coverage adds a marker to each package of the repository, so cover
+	// reads through the overlay whenever the build covers anything.
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"-cover"}, true},
+		{[]string{"-coverprofile=result.out"}, true},
+		{[]string{"-coverpkg=./..."}, true},
+		{[]string{"-covermode=atomic"}, true},
+		{nil, false},
+		{[]string{"-cover=false"}, false},
+	} {
+		opts, err := parseOptions(tc.args, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := needsCoverOverlay(root, opts, []goPackage{client}, nil, true); got != tc.want {
+			t.Errorf("line coverage with %q: activation=%v, want %v", tc.args, got, tc.want)
+		}
 	}
 }
 

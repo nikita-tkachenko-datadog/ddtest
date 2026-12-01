@@ -625,7 +625,9 @@ func runLineCoverageCompile(ctx context.Context, entry *LineCoverageEntry, logic
 
 	instrumenter := linecov.NewPackageInstrumenter(pkgPath)
 	instrumenter.AtomicCounters = slices.Contains(args[1:start], "-race")
-	instrumenter.HoistRowPointer = true
+	// Modules older than go1.17 get the probes that read the row themselves.
+	language, _, _ := toolFlag(args, start, "-lang")
+	instrumenter.HoistRowPointer = linecov.LanguageAllowsRowPointer(language)
 	// With -coveragecfg, the files are cover's output, as go test -cover
 	// gives them.
 	nativeCfg, cfgIndex, native := toolFlag(args, start, "-coveragecfg")
